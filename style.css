@@ -1,0 +1,399 @@
+/* ==========================================================================
+   ST Mobile Perf Booster v1.9.4 - 严格隔离版（绝不触碰任何全局 * 或拓展抽屉）
+   兼容 SillyTavern 1.19.x / SillyDroid / TauriTavern 2.3.0 & 2.5.1 (iOS/Android)
+   ========================================================================== */
+
+/* 1. GPU 防烫模式：通过酒馆原生变量关闭全抽屉毛玻璃模糊 + 去除抽屉与聊天区阴影（不破坏层叠上下文、绝不白板） */
+body.st-mpb-gpu-safe {
+    --SmartThemeBlurStrength: 0px !important;
+}
+
+body.st-mpb-gpu-safe #chat,
+body.st-mpb-gpu-safe #chat *,
+body.st-mpb-gpu-safe #sheld,
+body.st-mpb-gpu-safe #bg1,
+body.st-mpb-gpu-safe #bg_custom {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+}
+
+body.st-mpb-gpu-safe #top-settings-holder .drawer-content *,
+body.st-mpb-gpu-safe #right-nav-panel *,
+body.st-mpb-gpu-safe .popup * {
+    box-shadow: none !important;
+    text-shadow: none !important;
+}
+
+body.st-mpb-gpu-safe #chat .mes,
+body.st-mpb-gpu-safe #chat .mes_block,
+body.st-mpb-gpu-safe #chat .mes_text,
+body.st-mpb-gpu-safe #chat .mes_text * {
+    box-shadow: none !important;
+    text-shadow: none !important;
+}
+
+body.st-mpb-gpu-safe #bg1,
+body.st-mpb-gpu-safe #bg_custom {
+    filter: none !important;
+    -webkit-filter: none !important;
+}
+
+/* 不再强制压缩 #chat .mes 内部动画/过渡时长，避免角色卡折叠面板的淡入/展开动画失效变空白 */
+
+/* 2. 屏外楼层跳过排版与绘制 (Android/Chrome 生效，iOS & TauriTavern 有界自动避让) */
+body.st-mpb-cv #chat .mes {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 320px;
+    contain: layout style;
+}
+
+body.st-mpb-cv #chat .mes:nth-last-child(-n+2),
+body.st-mpb-cv #chat .mes.st-mpb-protected-mes,
+body.st-mpb-cv #chat .mes.st-mpb-active-mes,
+body.st-mpb-cv #chat .mes:has(details[open]) {
+    content-visibility: visible !important;
+    contain: none !important;
+}
+
+/* 3. 顶栏可滑动抽屉安全顺滑优化（完全排除拓展抽屉，杜绝白板） */
+body.st-mpb-panel-opt #left-nav-panel,
+body.st-mpb-panel-opt #rm_api_block,
+body.st-mpb-panel-opt #AdvancedFormatting,
+body.st-mpb-panel-opt #WorldInfo,
+body.st-mpb-panel-opt #user-settings-block,
+body.st-mpb-panel-opt #Backgrounds,
+body.st-mpb-panel-opt #PersonaManagement,
+body.st-mpb-panel-opt #right-nav-panel,
+body.st-mpb-panel-opt #world_popup_entries_list,
+body.st-mpb-panel-opt #bg_menu_content,
+body.st-mpb-panel-opt #user_avatar_block,
+body.st-mpb-panel-opt #rm_print_characters_block,
+body.st-mpb-panel-opt #completion_prompt_manager_list {
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+}
+
+/* 仅对纯扁平、无手风琴折叠/无 Select2 的长列表叶子项启用虚拟化 */
+body.st-mpb-panel-opt:not(.st-mpb-ios) #completion_prompt_manager_list > .completion_prompt_manager_prompt {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 42px;
+}
+
+body.st-mpb-panel-opt:not(.st-mpb-ios) #bg_menu_content .bg_example,
+body.st-mpb-panel-opt:not(.st-mpb-ios) #bg_menu_content .bg_folder_tile {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 110px;
+}
+
+body.st-mpb-panel-opt:not(.st-mpb-ios) #user_avatar_block > .avatar-container {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 90px;
+}
+
+body.st-mpb-panel-opt:not(.st-mpb-ios) #rm_print_characters_block > .character_select,
+body.st-mpb-panel-opt:not(.st-mpb-ios) #rm_print_characters_block > .group_select {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 72px;
+}
+
+/* 4. 轻量键盘顺滑优化（绝不隐藏任何浮层/弹窗，绝不给 #bg1/#top-bar 加 contain 或 transform） */
+body.st-mpb-ime-opt #send_textarea {
+    transition: none !important;
+    box-shadow: none !important;
+}
+
+body.st-mpb-ime-moving #chat * {
+    animation-play-state: paused !important;
+    transition: none !important;
+}
+
+/* 6. 切后台自动休眠（严格限定在 #chat 内部） */
+body.st-mpb-bg-sleep #chat * {
+    animation-play-state: paused !important;
+    transition: none !important;
+}
+
+/* 7. 全无损折叠样式：纯 HTML 用 display:none 零开销秒开；iframe 用零高度视觉折叠防销毁上下文 */
+.st-mpb-html-collapsed {
+    display: none !important;
+}
+
+.st-mpb-iframe-collapsed {
+    height: 0 !important;
+    min-height: 0 !important;
+    max-height: 0 !important;
+    overflow: hidden !important;
+    opacity: 0 !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+}
+
+/* 折叠占位条样式 */
+.st-mpb-collapsed-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 6px 0;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px dashed rgba(160, 160, 160, 0.5);
+    background: rgba(128, 128, 128, 0.14);
+    font-size: 0.85em;
+    color: inherit;
+    cursor: pointer;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.st-mpb-collapsed-box:active {
+    opacity: 0.72;
+}
+
+.st-mpb-collapsed-label {
+    opacity: 0.9;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.st-mpb-collapsed-btn {
+    flex-shrink: 0;
+    padding: 3px 10px;
+    border-radius: 5px;
+    border: 1px solid rgba(160, 160, 160, 0.55);
+    background: transparent;
+    color: inherit;
+    font-size: 0.9em;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+/* 展开后顶部附带的“重载 / 收起”迷你栏 */
+.st-mpb-recollapse-bar {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin: 6px 0 3px 0;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(160, 160, 160, 0.35);
+    background: rgba(128, 128, 128, 0.12);
+    font-size: 0.8em;
+    color: inherit;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.st-mpb-recollapse-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.st-mpb-recollapse-btn {
+    flex-shrink: 0;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid rgba(160, 160, 160, 0.55);
+    background: transparent;
+    color: inherit;
+    font-size: 0.92em;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+/* 设置面板内部样式 */
+.st-mpb-settings-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 6px 2px;
+}
+
+.st-mpb-env-badge {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(64, 158, 255, 0.14);
+    border: 1px solid rgba(64, 158, 255, 0.35);
+    font-size: 0.82em;
+    line-height: 1.45;
+}
+
+.st-mpb-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.st-mpb-scope-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background: rgba(128, 128, 128, 0.1);
+    font-size: 0.86em;
+}
+
+.st-mpb-stats-card {
+    padding: 9px 10px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.14);
+    border: 1px solid rgba(160, 160, 160, 0.28);
+    font-size: 0.85em;
+    line-height: 1.6;
+    word-break: break-word;
+}
+
+.st-mpb-section-title {
+    margin-top: 6px;
+    padding-top: 5px;
+    border-top: 1px dashed rgba(160, 160, 160, 0.3);
+    font-weight: 600;
+}
+
+.st-mpb-top-list {
+    margin: 4px 0 0 0;
+    padding-left: 16px;
+    font-size: 0.92em;
+    opacity: 0.95;
+}
+
+.st-mpb-top-list li {
+    margin: 2px 0;
+}
+
+/* 2 列自适应按钮网格 */
+.st-mpb-btn-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 4px;
+}
+
+.st-mpb-action-btn {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 4px !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    height: auto !important;
+    min-height: 34px !important;
+    aspect-ratio: auto !important;
+    padding: 6px 8px !important;
+    margin: 0 !important;
+    border-radius: 7px !important;
+    border: 1px solid rgba(160, 160, 160, 0.45) !important;
+    background: rgba(128, 128, 128, 0.14) !important;
+    color: inherit !important;
+    font-size: 0.86em !important;
+    line-height: 1.25 !important;
+    white-space: nowrap !important;
+    writing-mode: horizontal-tb !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    cursor: pointer !important;
+    box-sizing: border-box !important;
+}
+
+.st-mpb-action-btn:active {
+    opacity: 0.72;
+}
+
+.st-mpb-action-btn.st-mpb-span-2 {
+    grid-column: span 2;
+}
+
+.st-mpb-regex-audit-box {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 10px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.14);
+    border: 1px solid rgba(160, 160, 160, 0.3);
+    font-size: 0.84em;
+    line-height: 1.5;
+}
+
+.st-mpb-regex-audit-box.open {
+    display: flex;
+}
+
+.st-mpb-regex-list {
+    max-height: 190px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-right: 4px;
+}
+
+.st-mpb-regex-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    padding: 5px 6px;
+    border-radius: 6px;
+    background: rgba(128, 128, 128, 0.1);
+}
+
+.st-mpb-regex-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+}
+
+.st-mpb-regex-pattern {
+    font-family: monospace;
+    font-size: 0.88em;
+    opacity: 0.72;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.st-mpb-hint {
+    font-size: 0.82em;
+    opacity: 0.78;
+    margin-top: -2px;
+    line-height: 1.45;
+}
+
+.st-mpb-regex-ignore-btn {
+    flex-shrink: 0;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid rgba(160, 160, 160, 0.45);
+    background: transparent;
+    color: inherit;
+    font-size: 0.82em;
+    opacity: 0.8;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.st-mpb-regex-ignore-btn:active {
+    opacity: 0.5;
+}
+
+.st-mpb-dom-note {
+    margin-top: 4px;
+    font-size: 0.84em;
+    opacity: 0.72;
+    line-height: 1.4;
+}
