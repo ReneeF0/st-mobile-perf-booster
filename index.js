@@ -12,7 +12,6 @@ const DEFAULT_SETTINGS = {
     collapseMinNodes: 12,
     collapseMegaInRecent: false,
     megaBlockThreshold: 600,
-    backgroundSleep: true,
     keepLastSwipeOnClean: true,
     auditGlobalRegex: true,
     auditPresetRegex: true,
@@ -143,9 +142,6 @@ function applyBodyClasses() {
 
     if (!active || !cfg.imeSmoothMode) {
         endImeTransition();
-    }
-    if (!active || !cfg.backgroundSleep) {
-        document.body.classList.remove('st-mpb-bg-sleep');
     }
 }
 
@@ -692,22 +688,6 @@ function onGenerationEnd() {
     scheduleScan(750);
 }
 
-function onVisibilityChange() {
-    const cfg = getSettings();
-    if (!cfg.enabled || !cfg.backgroundSleep) {
-        document.body.classList.remove('st-mpb-bg-sleep');
-        return;
-    }
-    const hidden = document.hidden;
-    document.body.classList.toggle('st-mpb-bg-sleep', hidden);
-    if (hidden) {
-        document.querySelectorAll('video, audio').forEach((media) => {
-            try {
-                if (!media.paused) media.pause();
-            } catch (_) {}
-        });
-    }
-}
 
 // ----------------------------------------------------------------------------
 // 模块 C：正则体检（已完整回退至 v1.5.0 稳定版，绝不搬运或修改原生正则面板 DOM）
@@ -1273,7 +1253,6 @@ function refreshStatsUI() {
         heaviestLine,
         `<div>载入楼层${windowNote}：<b>${d.chatLength}</b> 楼 ｜ 预估文本：<b>${d.approxKB} KB</b></div>`,
         `<div>隐藏 Swipe 分支${windowNote}：<b>${d.hiddenSwipes}</b> 条${swipeWarn}</div>`,
-        `<div class="st-mpb-dom-note">💡 提示：GPU去模糊、屏外休眠与无损收起 iframe 降低的是渲染耗时，不会减少 DOM 总数；压低 DOM 总数需减少重型插件或精简正则/楼层。</div>`,
         topHtml ? `<div class="st-mpb-section-title">📊 页面区域 DOM 排行 Top 5</div><ul class="st-mpb-top-list">${topHtml}</ul>` : '',
         extHtml ? `<div class="st-mpb-section-title">🔌 单个拓展/浮层 DOM 排行 Top 10</div><ul class="st-mpb-top-list">${extHtml}</ul>` : '',
     ].join('');
@@ -1307,14 +1286,14 @@ async function cleanHiddenSwipes(btnEl) {
         if (pendingSwipeTimer) clearTimeout(pendingSwipeTimer);
         pendingSwipeTimer = setTimeout(() => {
             pendingSwipeConfirm = false;
-            if (btnEl) btnEl.textContent = '🧹 清理隐藏 Swipe 分支';
+            if (btnEl) btnEl.textContent = '清理隐藏分支';
         }, 5000);
         return;
     }
 
     pendingSwipeConfirm = false;
     if (pendingSwipeTimer) clearTimeout(pendingSwipeTimer);
-    if (btnEl) btnEl.textContent = '🧹 清理隐藏 Swipe 分支';
+    if (btnEl) btnEl.textContent = '清理隐藏分支';
 
     for (let i = 0; i < endIndex; i++) {
         const msg = ctx.chat[i];
@@ -1352,110 +1331,80 @@ function buildSettingsPanel() {
 
     const cfg = getSettings();
     const env = detectEnv();
-    const peers = [];
-    const hostLabel = env.isTauri
-        ? (env.isBoundedSurface ? 'TauriTavern (有界虚拟化)' : 'TauriTavern (标准模式)')
-        : 'SillyTavern / SillyDroid';
-    const osLabel = env.isIOS ? 'iOS WKWebView' : (env.isAndroid ? 'Android' : 'Desktop/Web');
+    const hostLabel = env.isTauri ? 'TauriTavern' : 'SillyTavern / SD';
+    const osLabel = env.isIOS ? 'iOS' : (env.isAndroid ? 'Android' : 'Web');
 
-    const peerHtml = peers.length > 0
-        ? `<div class="st-mpb-coexist-warn">🤝 已检测到同类优化插件：<b>${escapeHtml(peers.join('、'))}</b>。本助手已启用低侵入协同模式（零白屏、不冲突）。</div>`
-        : '';
+    const toggleRow = (id, label, checked) => `
+        <label class="st-mpb-item">
+            <span class="st-mpb-item-label">${label}</span>
+            <span class="st-mpb-switch">
+                <input id="${id}" type="checkbox" ${checked ? 'checked' : ''} />
+                <span class="st-mpb-slider"></span>
+            </span>
+        </label>`;
 
     const html = `
 <div id="${PANEL_ID}" class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-        <b>⚡ 移动端性能防烫助手 v1.9.4</b>
+        <b>移动端性能助手</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
         <div class="st-mpb-settings-group">
-            <div class="st-mpb-env-badge">
-                <span>运行环境：<b>${hostLabel}</b> ｜ <b>${osLabel}</b></span>
-            </div>
-            ${peerHtml}
-
-            <label class="checkbox_label">
-                <input id="st_mpb_enabled" type="checkbox" ${cfg.enabled ? 'checked' : ''} />
-                <span>启用性能优化总开关</span>
-            </label>
-
-            <label class="checkbox_label">
-                <input id="st_mpb_gpu_safe" type="checkbox" ${cfg.gpuSafeMode ? 'checked' : ''} />
-                <span>GPU 防烫模式（关闭全页毛玻璃模糊与重阴影，保留卡片展开动画）</span>
-            </label>
-
-            <label class="checkbox_label">
-                <input id="st_mpb_ime_smooth" type="checkbox" ${cfg.imeSmoothMode ? 'checked' : ''} />
-                <span>⌨️ 键盘弹起/落下顺滑优化（过渡期瞬时防重绘 + 轻量打字）</span>
-            </label>
-
-            <label class="checkbox_label">
-                <input id="st_mpb_panel_opt" type="checkbox" ${cfg.panelListOpt ? 'checked' : ''} />
-                <span>全顶栏抽屉安全顺滑优化（防滚动穿透 + 扁平列表虚拟化，零白屏）</span>
-            </label>
-
-            <label class="checkbox_label">
-                <input id="st_mpb_cv" type="checkbox" ${cfg.contentVisibility ? 'checked' : ''} />
-                <span>屏外楼层休眠（Android/Chrome 生效，iOS/TT有界自动避让）</span>
-            </label>
-
-            <label class="checkbox_label">
-                <input id="st_mpb_bg_sleep" type="checkbox" ${cfg.backgroundSleep ? 'checked' : ''} />
-                <span>切后台自动休眠（切出应用/息屏时暂停动效与媒体）</span>
-            </label>
-
-            <hr />
-
-            <label class="checkbox_label">
-                <input id="st_mpb_collapse_html" type="checkbox" ${cfg.collapseOldHtml ? 'checked' : ''} />
-                <span>智能收起旧角色楼层 HTML 状态栏 / iframe</span>
-            </label>
-            <div class="st-mpb-hint">按角色楼层(A)计数：最新是 User(B) 时上一楼 A 继续保留；仅当新 A 完全生成后再收起旧 A。</div>
-
-            <div class="st-mpb-row">
-                <label for="st_mpb_keep_recent_char">保留最新完整「角色楼层(A)」数：</label>
-                <input id="st_mpb_keep_recent_char" class="text_pole" type="number" min="0" max="20" style="width:72px;" value="${cfg.keepRecentCharCount}" />
+            <div class="st-mpb-env-bar">
+                <span><span class="st-mpb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
+                <span class="st-mpb-env-tag">v2.0</span>
             </div>
 
-            <div class="st-mpb-row">
-                <label for="st_mpb_min_nodes">旧楼面板折叠阈值（节点数）：</label>
-                <input id="st_mpb_min_nodes" class="text_pole" type="number" min="4" max="200" style="width:72px;" value="${cfg.collapseMinNodes}" />
+            <div class="st-mpb-card">
+                <div class="st-mpb-card-title">核心优化</div>
+                ${toggleRow('st_mpb_enabled', '总开关', cfg.enabled)}
+                ${toggleRow('st_mpb_gpu_safe', 'GPU 减负模式', cfg.gpuSafeMode)}
+                ${toggleRow('st_mpb_ime_smooth', '键盘顺滑优化', cfg.imeSmoothMode)}
+                ${toggleRow('st_mpb_panel_opt', '顶栏抽屉优化', cfg.panelListOpt)}
+                ${toggleRow('st_mpb_cv', '屏外楼层休眠', cfg.contentVisibility)}
             </div>
 
-            <label class="checkbox_label">
-                <input id="st_mpb_collapse_mega" type="checkbox" ${cfg.collapseMegaInRecent ? 'checked' : ''} />
-                <span>最新角色楼层的超重纯HTML（非iframe）也折叠</span>
-            </label>
-
-            <div class="st-mpb-row">
-                <label for="st_mpb_mega_threshold">最新角色楼层超重纯HTML阈值：</label>
-                <input id="st_mpb_mega_threshold" class="text_pole" type="number" min="100" max="5000" style="width:72px;" value="${cfg.megaBlockThreshold}" />
+            <div class="st-mpb-card">
+                <div class="st-mpb-card-title">楼层收起</div>
+                ${toggleRow('st_mpb_collapse_html', '收起旧楼状态栏 / iframe', cfg.collapseOldHtml)}
+                <div class="st-mpb-item">
+                    <label class="st-mpb-item-label" for="st_mpb_keep_recent_char">保留最新角色楼层</label>
+                    <input id="st_mpb_keep_recent_char" class="st-mpb-num-input" type="number" min="0" max="20" value="${cfg.keepRecentCharCount}" />
+                </div>
+                <div class="st-mpb-item">
+                    <label class="st-mpb-item-label" for="st_mpb_min_nodes">旧楼折叠节点阈值</label>
+                    <input id="st_mpb_min_nodes" class="st-mpb-num-input" type="number" min="4" max="200" value="${cfg.collapseMinNodes}" />
+                </div>
+                ${toggleRow('st_mpb_collapse_mega', '折叠最新楼超重纯 HTML', cfg.collapseMegaInRecent)}
+                <div class="st-mpb-item">
+                    <label class="st-mpb-item-label" for="st_mpb_mega_threshold">超重纯 HTML 阈值</label>
+                    <input id="st_mpb_mega_threshold" class="st-mpb-num-input" type="number" min="100" max="5000" value="${cfg.megaBlockThreshold}" />
+                </div>
             </div>
 
-            <hr />
-
-            <div class="st-mpb-scope-bar">
-                <span><b>正则体检范围：</b></span>
-                <label class="checkbox_label"><input id="st_mpb_audit_global" type="checkbox" ${cfg.auditGlobalRegex ? 'checked' : ''} /><span>全局</span></label>
-                <label class="checkbox_label"><input id="st_mpb_audit_preset" type="checkbox" ${cfg.auditPresetRegex ? 'checked' : ''} /><span>预设</span></label>
-                <label class="checkbox_label"><input id="st_mpb_audit_scoped" type="checkbox" ${cfg.auditScopedRegex ? 'checked' : ''} /><span>局部</span></label>
+            <div class="st-mpb-card">
+                <div class="st-mpb-card-title">正则与分支</div>
+                <div class="st-mpb-scope-row">
+                    <span class="st-mpb-item-label">体检范围</span>
+                    <div class="st-mpb-scope-pills">
+                        <label class="st-mpb-pill"><input id="st_mpb_audit_global" type="checkbox" ${cfg.auditGlobalRegex ? 'checked' : ''} /><span>全局</span></label>
+                        <label class="st-mpb-pill"><input id="st_mpb_audit_preset" type="checkbox" ${cfg.auditPresetRegex ? 'checked' : ''} /><span>预设</span></label>
+                        <label class="st-mpb-pill"><input id="st_mpb_audit_scoped" type="checkbox" ${cfg.auditScopedRegex ? 'checked' : ''} /><span>局部</span></label>
+                    </div>
+                </div>
+                ${toggleRow('st_mpb_keep_last_swipe', '清理时保留最新楼分支', cfg.keepLastSwipeOnClean)}
             </div>
 
-            <div id="st_mpb_stats_box" class="st-mpb-stats-card">点击下方“刷新诊断”查看各抽屉与插件 DOM 排行...</div>
+            <div id="st_mpb_stats_box" class="st-mpb-stats-card">点击「刷新诊断」查看当前 DOM 状态</div>
             <div id="st_mpb_regex_audit_box" class="st-mpb-regex-audit-box"></div>
 
-            <label class="checkbox_label">
-                <input id="st_mpb_keep_last_swipe" type="checkbox" ${cfg.keepLastSwipeOnClean ? 'checked' : ''} />
-                <span>清理 Swipe 时保留最新 1 楼的分支</span>
-            </label>
-
             <div class="st-mpb-btn-grid">
-                <button id="st_mpb_btn_refresh" type="button" class="st-mpb-action-btn">🔄 刷新诊断</button>
-                <button id="st_mpb_btn_regex_audit" type="button" class="st-mpb-action-btn">🔎 双向体检正则</button>
-                <button id="st_mpb_btn_rescan" type="button" class="st-mpb-action-btn">⚡ 立即收起旧楼</button>
-                <button id="st_mpb_btn_expand_all" type="button" class="st-mpb-action-btn">📂 全部展开</button>
-                <button id="st_mpb_btn_clean_swipes" type="button" class="st-mpb-action-btn st-mpb-span-2">🧹 清理隐藏 Swipe 分支</button>
+                <button id="st_mpb_btn_refresh" type="button" class="st-mpb-action-btn">刷新诊断</button>
+                <button id="st_mpb_btn_regex_audit" type="button" class="st-mpb-action-btn">体检正则</button>
+                <button id="st_mpb_btn_rescan" type="button" class="st-mpb-action-btn">收起旧楼</button>
+                <button id="st_mpb_btn_expand_all" type="button" class="st-mpb-action-btn">全部展开</button>
+                <button id="st_mpb_btn_clean_swipes" type="button" class="st-mpb-action-btn st-mpb-span-2">清理隐藏分支</button>
             </div>
         </div>
     </div>
@@ -1497,7 +1446,6 @@ function buildSettingsPanel() {
     bindCheckbox('st_mpb_ime_smooth', 'imeSmoothMode', applyBodyClasses);
     bindCheckbox('st_mpb_panel_opt', 'panelListOpt', applyBodyClasses);
     bindCheckbox('st_mpb_cv', 'contentVisibility', applyBodyClasses);
-    bindCheckbox('st_mpb_bg_sleep', 'backgroundSleep', applyBodyClasses);
     bindCheckbox('st_mpb_collapse_html', 'collapseOldHtml', () => scheduleScan(50));
     bindCheckbox('st_mpb_collapse_mega', 'collapseMegaInRecent', () => {
         restoreAllCollapsed();
@@ -1604,13 +1552,12 @@ async function init() {
         }
     }
 
-    document.addEventListener('visibilitychange', onVisibilityChange);
 
     if (!env.isBoundedSurface) {
         scheduleScan(700);
     }
 
-    console.log(`[ST-Mobile-Perf-Booster] v1.9.4 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[ST-Mobile-Perf-Booster] v2.0.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {

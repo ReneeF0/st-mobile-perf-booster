@@ -1,12 +1,12 @@
 {
-  "display_name": "移动端性能防烫助手 (Mobile Perf Booster)",
+  "display_name": "移动端性能助手 (Mobile Perf Booster)",
   "loading_order": 99,
   "requires": [],
   "optional": [],
-  "js": "index.js?v=1.9.4",
-  "css": "style.css?v=1.9.4",
+  "js": "index.js?v=2.0.0",
+  "css": "style.css?v=2.0.0",
   "author": "Custom Mobile Optimizer",
-  "version": "1.9.4",
+  "version": "2.0.0",
   "homePage": "https://github.com/your-username/st-mobile-perf-booster",
   "auto_update": false,
   "hooks": {
