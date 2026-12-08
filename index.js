@@ -1053,6 +1053,182 @@ function applyRegexToggle(selector, sourceList, targetDisabled) {
     refreshStatsUI();
 }
 
+
+function parseStRegexExact(findRegexStr, ctx) {
+    if (!findRegexStr || typeof findRegexStr !== 'string') return null;
+    let raw = findRegexStr;
+    if (ctx && typeof ctx.substituteParams === 'function') {
+        try {
+            raw = ctx.substituteParams(raw);
+        } catch (_) {}
+    }
+    const match = raw.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+    try {
+        if (match) {
+            const flags = match[2].replace(/y/g, '');
+            return new RegExp(match[1], flags);
+        }
+        return new RegExp(raw, 'g');
+    } catch (_) {
+        return null;
+    }
+}
+
+function runRegexBenchmark() {
+    const ctx = getContextSafe();
+    const cfg = getSettings();
+    const box = document.getElementById('st_mpb_regex_audit_box');
+    if (!ctx || !box) return;
+
+    if (!cfg.auditGlobalRegex && !cfg.auditPresetRegex && !cfg.auditScopedRegex) {
+        box.classList.add('open');
+        box.innerHTML = '<div>请先在上方勾选至少一个正则范围（全局 / 预设 / 局部）。</div>';
+        return;
+    }
+
+    const chatArr = Array.isArray(ctx.chat) ? ctx.chat : [];
+    const sampleTexts = [];
+    // 取最近 40 楼作为测速样本，总字符上限约 100KB，避免极端回溯卡死手机
+    let totalChars = 0;
+    for (let i = chatArr.length - 1; i >= 0 && sampleTexts.length < 40 && totalChars < 100000; i--) {
+        const msg = chatArr[i];
+        if (!msg || typeof msg.mes !== 'string' || !msg.mes) continue;
+        sampleTexts.push(msg.mes);
+        totalChars += msg.mes.length;
+    }
+
+    if (sampleTexts.length === 0) {
+        box.classList.add('open');
+        box.innerHTML = '<div>当前未打开聊天记录或聊天为空，请先进入一个聊天再测速。</div>';
+        return;
+    }
+
+    const allScripts = collectScopedRegexScripts(ctx, cfg);
+    const enabledScripts = allScripts.filter((item) => item.script && !item.script.disabled);
+
+    box.classList.add('open');
+    if (enabledScripts.length === 0) {
+        box.innerHTML = '<div>所选范围内当前没有已开启的正则。</div>';
+        return;
+    }
+
+    const results = [];
+    let grandTotalMs = 0;
+
+    for (const item of enabledScripts) {
+        const s = item.script;
+        const re = parseStRegexExact(s.findRegex, ctx);
+        if (!re) continue;
+
+        let elapsed = 0;
+        let hitFloors = 0;
+        let aborted = false;
+
+        for (let i = 0; i < sampleTexts.length; i++) {
+            const text = sampleTexts[i];
+            const t0 = performance.now();
+            try {
+                if (re.global) re.lastIndex = 0;
+                let matched = false;
+                text.replace(re, () => {
+                    matched = true;
+                    return '';
+                });
+                if (matched) hitFloors++;
+            } catch (_) {}
+            elapsed += (performance.now() - t0);
+            // 单条正则累计超 50ms 提前熔断，防止灾难性回溯锁死页面
+            if (elapsed >= 50) {
+                aborted = true;
+                break;
+            }
+        }
+
+        grandTotalMs += elapsed;
+        results.push({
+            id: s.id,
+            name: s.scriptName || '(未命名正则)',
+            scope: item.scope,
+            pattern: s.findRegex || '',
+            ms: elapsed,
+            hitFloors,
+            aborted,
+            promptOnly: Boolean(s.promptOnly && !s.markdownOnly),
+        });
+    }
+
+    results.sort((a, b) => b.ms - a.ms);
+    const topSlow = results.slice(0, 15);
+    lastAuditUnmatchedEnabled = topSlow;
+
+    const scopeNames = [
+        cfg.auditGlobalRegex ? '全局' : null,
+        cfg.auditPresetRegex ? '预设' : null,
+        cfg.auditScopedRegex ? '局部' : null,
+    ].filter(Boolean).join(' + ');
+
+    const rowsHtml = topSlow.map((r, idx) => {
+        const badge = r.aborted || r.ms >= 15 ? '🔴' : (r.ms >= 3 ? '🟡' : '🟢');
+        const msText = r.aborted ? `>${r.ms.toFixed(1)}ms (疑似回溯)` : `${r.ms.toFixed(2)}ms`;
+        const tagText = r.promptOnly ? ' · 仅提示词' : '';
+        return `
+            <label class="st-mpb-regex-item">
+                <input type="checkbox" class="st-mpb-bench-disable-pick" data-idx="${idx}" />
+                <div class="st-mpb-regex-meta">
+                    <div>${badge} <b>${msText}</b> ｜ [${escapeHtml(r.scope)}] ${escapeHtml(r.name)}</div>
+                    <div class="st-mpb-regex-pattern">命中 ${r.hitFloors}/${sampleTexts.length} 楼${tagText} ｜ ${escapeHtml(r.pattern)}</div>
+                </div>
+            </label>
+        `;
+    }).join('');
+
+    box.innerHTML = [
+        `<div>⏱️ 范围：<b>${scopeNames}</b> ｜ 已开 <b>${enabledScripts.length}</b> 条 ｜ 样本 <b>${sampleTexts.length}</b> 楼</div>`,
+        `<div>总耗时：<b>${grandTotalMs.toFixed(2)} ms</b>（按单条耗时从慢到快 Top ${topSlow.length}）</div>`,
+        `<div class="st-mpb-hint">🔴 ≥15ms 明显拖慢 ｜ 🟡 ≥3ms 偏慢 ｜ 🟢 &lt;3ms 轻量（勾选想停用的条目再点关闭）</div>`,
+        `<div class="st-mpb-regex-list">${rowsHtml}</div>`,
+        `<div class="st-mpb-btn-grid">
+            <button id="st_mpb_bench_disable_picked" type="button" class="st-mpb-action-btn">关闭所选正则</button>
+            <button id="st_mpb_bench_close_box" type="button" class="st-mpb-action-btn">收起测速</button>
+        </div>`,
+    ].join('');
+
+    document.getElementById('st_mpb_bench_disable_picked')?.addEventListener('click', () => {
+        const picks = Array.from(document.querySelectorAll('.st-mpb-bench-disable-pick:checked'));
+        if (picks.length === 0) {
+            if (window.toastr) window.toastr.info('请先勾选要关闭的慢正则。');
+            return;
+        }
+        let changedCount = 0;
+        for (const cb of picks) {
+            const idx = parseInt(cb.dataset.idx, 10);
+            const item = topSlow[idx];
+            if (!item || !item.id) continue;
+            const row = document.getElementById(item.id);
+            const toggle = row ? row.querySelector('.disable_regex') : null;
+            if (toggle && !toggle.checked) {
+                toggle.checked = true;
+                toggle.dispatchEvent(new Event('input', { bubbles: true }));
+                toggle.dispatchEvent(new Event('change', { bubbles: true }));
+                changedCount++;
+            }
+        }
+        if (window.toastr) {
+            if (changedCount > 0) {
+                window.toastr.success(`已关闭 ${changedCount} 条慢正则并同步保存！`);
+            } else {
+                window.toastr.info('未找到对应的正则开关（请先点开一次原生正则面板再试）。');
+            }
+        }
+        runRegexBenchmark();
+    refreshStatsUI();
+    });
+
+    document.getElementById('st_mpb_bench_close_box')?.addEventListener('click', () => {
+        box.classList.remove('open');
+    });
+}
+
 // ----------------------------------------------------------------------------
 // 模块 D：全页 DOM 大户 + 单个拓展/插件 DOM 精确透视排行
 // ----------------------------------------------------------------------------
@@ -1353,7 +1529,7 @@ function buildSettingsPanel() {
         <div class="st-mpb-settings-group">
             <div class="st-mpb-env-bar">
                 <span><span class="st-mpb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="st-mpb-env-tag">v2.0</span>
+                <span class="st-mpb-env-tag">v2.1</span>
             </div>
 
             <div class="st-mpb-card">
@@ -1402,9 +1578,10 @@ function buildSettingsPanel() {
             <div class="st-mpb-btn-grid">
                 <button id="st_mpb_btn_refresh" type="button" class="st-mpb-action-btn">刷新诊断</button>
                 <button id="st_mpb_btn_regex_audit" type="button" class="st-mpb-action-btn">体检正则</button>
+                <button id="st_mpb_btn_regex_bench" type="button" class="st-mpb-action-btn">正则测速</button>
+                <button id="st_mpb_btn_clean_swipes" type="button" class="st-mpb-action-btn">清理隐藏分支</button>
                 <button id="st_mpb_btn_rescan" type="button" class="st-mpb-action-btn">收起旧楼</button>
                 <button id="st_mpb_btn_expand_all" type="button" class="st-mpb-action-btn">全部展开</button>
-                <button id="st_mpb_btn_clean_swipes" type="button" class="st-mpb-action-btn st-mpb-span-2">清理隐藏分支</button>
             </div>
         </div>
     </div>
@@ -1471,6 +1648,7 @@ function buildSettingsPanel() {
 
     document.getElementById('st_mpb_btn_refresh')?.addEventListener('click', refreshStatsUI);
     document.getElementById('st_mpb_btn_regex_audit')?.addEventListener('click', runRegexAudit);
+    document.getElementById('st_mpb_btn_regex_bench')?.addEventListener('click', runRegexBenchmark);
     document.getElementById('st_mpb_btn_rescan')?.addEventListener('click', () => {
         removeRecollapseBars(document.getElementById('chat') || document);
         document.querySelectorAll('#chat [data-mpb-expanded]').forEach((el) => {
@@ -1557,7 +1735,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[ST-Mobile-Perf-Booster] v2.0.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[ST-Mobile-Perf-Booster] v2.1.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
