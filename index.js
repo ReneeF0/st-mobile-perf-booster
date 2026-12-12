@@ -3,15 +3,14 @@ const PANEL_ID = 'st_mpb_settings_panel';
 
 const DEFAULT_SETTINGS = {
     enabled: true,
-    gpuSafeMode: true,
-    contentVisibility: true,
-    panelListOpt: true,
-    imeSmoothMode: true,
+    drawerInstantScroll: true,
+    noopDomGuard: true,
+    gentleGpuCool: false,
+    flushSaveOnHide: true,
+    wakeLockOnGen: true,
+    collapseOldIframes: true,
     collapseOldHtml: true,
     keepRecentCharCount: 1,
-    collapseMinNodes: 12,
-    collapseMegaInRecent: false,
-    megaBlockThreshold: 600,
     keepLastSwipeOnClean: true,
     auditGlobalRegex: true,
     auditPresetRegex: true,
@@ -19,41 +18,15 @@ const DEFAULT_SETTINGS = {
     ignoredRegexIds: [],
 };
 
-// 运行环境检测（兼容 ST 1.19.x / SillyDroid / TauriTavern 2.3.0 & 2.5.1 / iOS WKWebView）
+// 环境检测（适配 SillyDroid / 原版 SillyTavern / 云酒馆）
 function detectEnv() {
     const ua = navigator.userAgent || '';
     const isIOS = /iPad|iPhone|iPod/.test(ua)
         || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-    const isTauri = Boolean(window.__TAURITAVERN__);
-    const chatSurfaceApi = window.__TAURITAVERN__?.api?.chatSurface || null;
-    const isBoundedSurface = chatSurfaceApi?.isManagedOwnershipRequired?.() === true;
     const isAndroid = /Android/i.test(ua);
-    return { isIOS, isAndroid, isTauri, isBoundedSurface, chatSurfaceApi };
-}
-
-// 检测已安装的其他社区性能优化拓展（柏宝箱 / 鸡尾酒 / 鸡尾酒+ / 砚台）
-function detectPeerOptimizers() {
-    const found = [];
-    const extRootText = [
-        document.getElementById('extensions_settings')?.textContent || '',
-        document.getElementById('extensions_settings2')?.textContent || '',
-    ].join('\n');
-
-    const scripts = Array.from(document.querySelectorAll('script[src]')).map((s) => s.src.toLowerCase());
-    const hasScript = (kw) => scripts.some((u) => u.includes(kw));
-
-    if (hasScript('cocktail-plus') || /鸡尾酒\+|cocktail-plus/i.test(extRootText)) {
-        found.push('鸡尾酒+ (cocktail-plus)');
-    } else if (hasScript('/cocktail/') || /鸡尾酒|st-chat-render-optimizer/i.test(extRootText)) {
-        found.push('鸡尾酒 (cocktail)');
-    }
-    if (hasScript('baibai') || hasScript('resize-guard') || /柏宝箱|柏宝砚|Mobile-Resize-Guard/i.test(extRootText)) {
-        found.push('柏宝箱 (BaiBai)');
-    }
-    if (hasScript('st-mate') || /砚台|st-mate/i.test(extRootText)) {
-        found.push('砚台 (st-mate)');
-    }
-    return found;
+    const isLocalhost = /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(location.hostname || '');
+    const isSD = isAndroid && isLocalhost;
+    return { isIOS, isAndroid, isSD, isLocalhost };
 }
 
 const KNOWN_HOST_TOP_IDS = new Set([
@@ -70,13 +43,11 @@ const KNOWN_HOST_TOP_IDS = new Set([
     'preloader',
 ]);
 
-const storedNodes = new WeakMap();
+const storedIframes = new WeakMap();
 let scanTimer = null;
-let imeMovingTimer = null;
-let lastVisualHeight = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+let genWatchdogTimer = null;
 let isInitialized = false;
 let isGenerating = false;
-let chatSurfaceRegistered = false;
 let pendingSwipeConfirm = false;
 let pendingSwipeTimer = null;
 let lastAuditUnmatchedEnabled = [];
@@ -112,100 +83,144 @@ function saveSettings() {
         ctx.saveSettingsDebounced();
     }
 }
-
-function applyTextareaOptimization() {
-    const cfg = getSettings();
-    const ta = document.getElementById('send_textarea');
-    if (!ta) return;
-    if (cfg.enabled && cfg.imeSmoothMode) {
-        ta.setAttribute('spellcheck', 'false');
-        ta.setAttribute('autocorrect', 'off');
-    } else {
-        ta.removeAttribute('spellcheck');
-        ta.removeAttribute('autocorrect');
-    }
-}
-
 function applyBodyClasses() {
     const cfg = getSettings();
-    const env = detectEnv();
     const active = !!cfg.enabled;
-
-    document.body.classList.toggle('st-mpb-ios', env.isIOS);
-    document.body.classList.toggle('st-mpb-gpu-safe', active && !!cfg.gpuSafeMode);
-
-    const allowChatCv = active && !!cfg.contentVisibility && !env.isIOS && !env.isBoundedSurface;
-    document.body.classList.toggle('st-mpb-cv', allowChatCv);
-    document.body.classList.toggle('st-mpb-panel-opt', active && !!cfg.panelListOpt);
-    document.body.classList.toggle('st-mpb-ime-opt', active && !!cfg.imeSmoothMode);
-    applyTextareaOptimization();
-
-    if (!active || !cfg.imeSmoothMode) {
-        endImeTransition();
-    }
+    document.body.classList.toggle('st-mpb-drawer-fast', active && !!cfg.drawerInstantScroll);
+    document.body.classList.toggle('st-mpb-gpu-cool', active && !!cfg.gentleGpuCool);
+    syncNoopGuardState();
 }
 
 // ----------------------------------------------------------------------------
-// 模块 0：轻量键盘优化（仅在视口因软键盘缩放时暂停 #chat 动画，绝不隐藏任何弹窗/抽屉/浮层）
+// 模块 0：通用防插件空转拦截（拦截第三方脚本重复写入相同 DOM 属性，阻断死循环）
 // ----------------------------------------------------------------------------
-function endImeTransition() {
-    if (imeMovingTimer) {
-        clearTimeout(imeMovingTimer);
-        imeMovingTimer = null;
-    }
-    document.body.classList.remove('st-mpb-ime-moving');
-}
+let noopGuardInstalled = false;
+let noopGuardActive = false;
 
-function triggerImeTransition(durationMs = 260) {
-    const cfg = getSettings();
-    if (!cfg.enabled || !cfg.imeSmoothMode) return;
-    document.body.classList.add('st-mpb-ime-moving');
-    if (imeMovingTimer) clearTimeout(imeMovingTimer);
-    imeMovingTimer = setTimeout(endImeTransition, durationMs);
-}
+const NOOP_GUARD_SKIP_ATTRS = new Set([
+    'src', 'srcdoc', 'href', 'value', 'checked', 'selected', 'open', 'style',
+]);
 
+function installNoopDomGuard() {
+    if (noopGuardInstalled) return;
+    noopGuardInstalled = true;
 
-// 点击聊天楼层内的折叠栏/交互控件时，立即解除该楼层的 content-visibility 限制，防止展开后内容漏绘空白
-function setupChatInteractGuard() {
-    const markMesActive = (target) => {
-        if (!target || typeof target.closest !== 'function') return;
-        const mes = target.closest('#chat .mes');
-        if (!mes) return;
-        mes.classList.add('st-mpb-active-mes');
-        requestAnimationFrame(() => {
-            mes.style.transform = 'translateZ(0)';
-            requestAnimationFrame(() => {
-                mes.style.transform = '';
+    try {
+        const origSetAttr = Element.prototype.setAttribute;
+        if (typeof origSetAttr === 'function') {
+            Element.prototype.setAttribute = function (name, value) {
+                if (noopGuardActive && typeof name === 'string') {
+                    const lower = name.toLowerCase();
+                    if (!NOOP_GUARD_SKIP_ATTRS.has(lower)) {
+                        const strVal = String(value);
+                        if (this.hasAttribute(name) && this.getAttribute(name) === strVal) {
+                            return;
+                        }
+                    }
+                }
+                return origSetAttr.call(this, name, value);
+            };
+        }
+    } catch (_) {}
+
+    try {
+        const origToggleAttr = Element.prototype.toggleAttribute;
+        if (typeof origToggleAttr === 'function') {
+            Element.prototype.toggleAttribute = function (name, force) {
+                if (noopGuardActive && force !== undefined && typeof name === 'string') {
+                    const lower = name.toLowerCase();
+                    if (!NOOP_GUARD_SKIP_ATTRS.has(lower)) {
+                        const has = this.hasAttribute(name);
+                        if (Boolean(force) === has) {
+                            return has;
+                        }
+                    }
+                }
+                return origToggleAttr.apply(this, arguments);
+            };
+        }
+    } catch (_) {}
+
+    const guardProp = (proto, prop, normalize) => {
+        try {
+            const desc = Object.getOwnPropertyDescriptor(proto, prop);
+            if (!desc || !desc.configurable || typeof desc.get !== 'function' || typeof desc.set !== 'function') return;
+            Object.defineProperty(proto, prop, {
+                configurable: true,
+                enumerable: desc.enumerable,
+                get: desc.get,
+                set(val) {
+                    if (noopGuardActive) {
+                        try {
+                            if (normalize(val) === desc.get.call(this)) {
+                                    return;
+                            }
+                        } catch (_) {}
+                    }
+                    desc.set.call(this, val);
+                },
             });
-        });
+        } catch (_) {}
     };
-    document.addEventListener('click', (e) => {
-        if (e.target && e.target.closest && e.target.closest('#chat .mes_text')) {
-            markMesActive(e.target);
+
+    guardProp(HTMLElement.prototype, 'hidden', (v) => Boolean(v));
+    guardProp(HTMLElement.prototype, 'title', (v) => (v == null ? '' : String(v)));
+    guardProp(HTMLElement.prototype, 'tabIndex', (v) => Number(v));
+    guardProp(Element.prototype, 'className', (v) => (v == null ? '' : String(v)));
+
+    try {
+        const origAdd = DOMTokenList.prototype.add;
+        if (typeof origAdd === 'function') {
+            DOMTokenList.prototype.add = function (...tokens) {
+                if (noopGuardActive && tokens.length > 0) {
+                    let allHave = true;
+                    for (let i = 0; i < tokens.length; i++) {
+                        if (!this.contains(tokens[i])) {
+                            allHave = false;
+                            break;
+                        }
+                    }
+                    if (allHave) {
+                        return;
+                    }
+                }
+                return origAdd.apply(this, tokens);
+            };
         }
-    }, { passive: true });
-    document.addEventListener('toggle', (e) => {
-        if (e.target && e.target.tagName === 'DETAILS') {
-            markMesActive(e.target);
+        const origRemove = DOMTokenList.prototype.remove;
+        if (typeof origRemove === 'function') {
+            DOMTokenList.prototype.remove = function (...tokens) {
+                if (noopGuardActive && tokens.length > 0) {
+                    let anyHas = false;
+                    for (let i = 0; i < tokens.length; i++) {
+                        if (this.contains(tokens[i])) {
+                            anyHas = true;
+                            break;
+                        }
+                    }
+                    if (!anyHas) {
+                        return;
+                    }
+                }
+                return origRemove.apply(this, tokens);
+            };
         }
-    }, true);
+    } catch (_) {}
 }
 
-function setupImeGuard() {
-    if (window.visualViewport) {
-        window.visualViewport.addEventListener('resize', () => {
-            const newH = window.visualViewport.height;
-            const delta = Math.abs(newH - lastVisualHeight);
-            lastVisualHeight = newH;
-            if (delta >= 120) {
-                triggerImeTransition(260);
-            }
-        }, { passive: true });
+function syncNoopGuardState() {
+    const cfg = getSettings();
+    const shouldRun = Boolean(cfg.enabled && cfg.noopDomGuard);
+    if (shouldRun && !noopGuardInstalled) {
+        installNoopDomGuard();
     }
+    noopGuardActive = shouldRun;
 }
+
+
 
 // ----------------------------------------------------------------------------
-// 模块 A：智能按角色楼层保留 (A=角色, B=User) + 无损防白屏 iframe 收起/展开/重载
+// 模块 A：极轻量旧角色楼层无损收起（iframe 零高度 + 纯 HTML 浅层识别秒开，零同步回流）
 // ----------------------------------------------------------------------------
 function removeRecollapseBars(scope = document) {
     if (!scope || typeof scope.querySelectorAll !== 'function') return;
@@ -224,151 +239,45 @@ function isThirdPartyPlaceholder(el) {
         || id.includes('baibai');
 }
 
-function wakeUpIframeLayout(el) {
-    const iframes = el.tagName === 'IFRAME'
-        ? [el]
-        : Array.from(el.querySelectorAll ? el.querySelectorAll('iframe') : []);
-
-    for (const iframe of iframes) {
-        try {
-            const savedH = parseInt(iframe.dataset.mpbSavedHeight || '0', 10);
-            const curH = iframe.getBoundingClientRect().height;
-            if (curH < 30 && savedH >= 40) {
-                iframe.style.height = `${savedH}px`;
-            }
-
-            if (iframe.contentWindow) {
-                iframe.contentWindow.dispatchEvent(new Event('resize'));
-            }
-            const doc = iframe.contentDocument;
-            if (doc && doc.documentElement) {
-                const realH = Math.max(
-                    doc.documentElement.scrollHeight || 0,
-                    doc.body ? (doc.body.scrollHeight || 0) : 0,
-                );
-                if (realH >= 40 && iframe.getBoundingClientRect().height < 40) {
-                    iframe.style.height = `${realH}px`;
-                }
-            }
-
-            setTimeout(() => {
-                if (!iframe.isConnected || iframe.classList.contains('st-mpb-iframe-collapsed')) return;
-                if (iframe.getBoundingClientRect().height < 30) {
-                    iframe.style.minHeight = '280px';
-                }
-                try {
-                    iframe.contentWindow?.dispatchEvent(new Event('resize'));
-                } catch (_) {}
-            }, 120);
-        } catch (_) {}
-    }
-
+function wakeUpIframeOnExpand(iframe) {
+    if (!iframe || !iframe.isConnected) return;
     try {
-        window.dispatchEvent(new Event('resize'));
+        if (iframe.contentWindow) {
+            iframe.contentWindow.dispatchEvent(new Event('resize'));
+        }
     } catch (_) {}
-}
-
-function reloadIframesInside(el) {
-    const iframes = el.tagName === 'IFRAME'
-        ? [el]
-        : Array.from(el.querySelectorAll ? el.querySelectorAll('iframe') : []);
-
-    for (const iframe of iframes) {
+    setTimeout(() => {
+        if (!iframe.isConnected || iframe.classList.contains('st-mpb-iframe-collapsed')) return;
         try {
-            if (iframe.hasAttribute('srcdoc')) {
-                const html = iframe.getAttribute('srcdoc');
-                iframe.setAttribute('srcdoc', html);
-            } else if (iframe.src && iframe.src !== 'about:blank') {
-                const s = iframe.src;
-                iframe.src = s;
-            } else if (iframe.contentWindow && typeof iframe.contentWindow.location?.reload === 'function') {
-                iframe.contentWindow.location.reload();
+            const curH = iframe.getBoundingClientRect().height;
+            if (curH < 30) {
+                const doc = iframe.contentDocument;
+                const realH = doc ? Math.max(doc.documentElement?.scrollHeight || 0, doc.body?.scrollHeight || 0) : 0;
+                iframe.style.height = realH >= 40 ? `${realH}px` : '280px';
             }
+            iframe.contentWindow?.dispatchEvent(new Event('resize'));
         } catch (_) {}
-    }
-    setTimeout(() => wakeUpIframeLayout(el), 180);
+    }, 100);
 }
 
-function restorePlaceholder(placeholder, addRecollapseBar = false, isRecentChar = false) {
-    const entry = storedNodes.get(placeholder);
-    if (!entry || !entry.el) return;
-
-    const { el, mode } = entry;
-    if (mode === 'iframe') {
-        el.classList.remove('st-mpb-iframe-collapsed');
-        delete el.dataset.mpbHidden;
-        if (placeholder.parentNode) placeholder.remove();
-        storedNodes.delete(placeholder);
-        wakeUpIframeLayout(el);
-    } else {
-        // 纯 HTML 无损秒开：直接移除 display:none，事件绑定和折叠状态 100% 完好，绝不白屏
-        el.classList.remove('st-mpb-html-collapsed');
-        delete el.dataset.mpbHidden;
-        if (placeholder.parentNode) placeholder.remove();
-        storedNodes.delete(placeholder);
-    }
-
-    if (addRecollapseBar && el.parentNode) {
-        if (el.previousElementSibling?.classList.contains('st-mpb-recollapse-bar')) {
-            el.previousElementSibling.remove();
+function reloadIframe(iframe) {
+    if (!iframe || !iframe.isConnected) return;
+    try {
+        if (iframe.hasAttribute('srcdoc')) {
+            const html = iframe.getAttribute('srcdoc');
+            iframe.setAttribute('srcdoc', html);
+        } else if (iframe.src && iframe.src !== 'about:blank') {
+            const s = iframe.src;
+            iframe.src = s;
+        } else if (iframe.contentWindow && typeof iframe.contentWindow.location?.reload === 'function') {
+            iframe.contentWindow.location.reload();
         }
-        const bar = createRecollapseBar(el, isRecentChar, mode);
-        el.parentNode.insertBefore(bar, el);
-    }
+    } catch (_) {}
+    setTimeout(() => wakeUpIframeOnExpand(iframe), 160);
 }
 
-function restoreAllCollapsed(scope = document) {
-    if (!scope || typeof scope.querySelectorAll !== 'function') return;
-    removeRecollapseBars(scope);
-    const placeholders = scope.querySelectorAll('.st-mpb-collapsed-box');
-    placeholders.forEach((ph) => restorePlaceholder(ph, false, false));
-    scope.querySelectorAll('.st-mpb-html-collapsed').forEach((el) => {
-        el.classList.remove('st-mpb-html-collapsed');
-        delete el.dataset.mpbHidden;
-    });
-    scope.querySelectorAll('.st-mpb-iframe-collapsed').forEach((el) => {
-        el.classList.remove('st-mpb-iframe-collapsed');
-        delete el.dataset.mpbHidden;
-        wakeUpIframeLayout(el);
-    });
-}
-
-function countSubNodes(el) {
-    return el.getElementsByTagName('*').length;
-}
-
-function hasIframeInside(el) {
-    return el.tagName === 'IFRAME' || Boolean(el.querySelector && el.querySelector('iframe'));
-}
-
-function collapseElement(el, isRecentChar) {
-    if (!el || !el.isConnected || !el.parentNode) return;
-    if (el.dataset.mpbHidden === '1') return;
-
-    const mode = hasIframeInside(el) ? 'iframe' : 'html';
-    const placeholder = createPlaceholder(el, isRecentChar, mode);
-
-    if (mode === 'iframe') {
-        const iframes = el.tagName === 'IFRAME' ? [el] : Array.from(el.querySelectorAll('iframe'));
-        for (const f of iframes) {
-            const h = Math.round(f.getBoundingClientRect().height);
-            if (h >= 40) {
-                f.dataset.mpbSavedHeight = String(h);
-            }
-        }
-        el.classList.add('st-mpb-iframe-collapsed');
-    } else {
-        el.classList.add('st-mpb-html-collapsed');
-    }
-
-    el.dataset.mpbHidden = '1';
-    el.parentNode.insertBefore(placeholder, el);
-}
-
-function createRecollapseBar(el, isRecentChar = false, mode = 'html') {
-    const isIframeMode = (el.tagName === 'IFRAME' || mode === 'iframe');
-    const labelText = isIframeMode ? '旧楼内嵌网页 (iframe) 已展开' : '旧楼状态栏已展开（点击此处一键收起）';
-
+function createRecollapseBar(el, mode = 'iframe') {
+    const isIframe = mode === 'iframe';
     const bar = document.createElement('div');
     bar.className = 'st-mpb-recollapse-bar';
     bar.setAttribute('role', 'button');
@@ -376,12 +285,12 @@ function createRecollapseBar(el, isRecentChar = false, mode = 'html') {
 
     const label = document.createElement('span');
     label.className = 'st-mpb-collapsed-label';
-    label.textContent = `▲ ${labelText}`;
+    label.textContent = isIframe ? '▲ 旧楼内嵌网页 (iframe) 已展开' : '▲ 旧楼状态栏已展开（点击收起）';
 
     const actions = document.createElement('div');
     actions.className = 'st-mpb-recollapse-actions';
 
-    if (isIframeMode) {
+    if (isIframe) {
         const reloadBtn = document.createElement('button');
         reloadBtn.type = 'button';
         reloadBtn.className = 'st-mpb-recollapse-btn';
@@ -389,7 +298,7 @@ function createRecollapseBar(el, isRecentChar = false, mode = 'html') {
         reloadBtn.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
-            reloadIframesInside(el);
+            reloadIframe(el);
         });
         actions.appendChild(reloadBtn);
     }
@@ -402,10 +311,9 @@ function createRecollapseBar(el, isRecentChar = false, mode = 'html') {
     const collapseBack = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        delete el.dataset.mpbExpanded;
+        delete el.dataset.stMpbExpanded;
         bar.remove();
-        collapseElement(el, isRecentChar);
-        refreshStatsUI();
+        collapseTargetElement(el, mode);
     };
     collapseBtn.addEventListener('click', collapseBack);
     bar.addEventListener('click', collapseBack);
@@ -416,45 +324,8 @@ function createRecollapseBar(el, isRecentChar = false, mode = 'html') {
     return bar;
 }
 
-function isHeavyElement(el, minNodes, megaOnly, megaThreshold) {
-    if (!el || el.nodeType !== 1) return false;
-    if (el.classList.contains('st-mpb-collapsed-box') || el.classList.contains('st-mpb-recollapse-bar')) return false;
-    if (isThirdPartyPlaceholder(el)) return false;
-    if (el.dataset && (el.dataset.mpbExpanded === '1' || el.dataset.mpbHidden === '1')) return false;
-
-    const tag = el.tagName;
-    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'BR' || tag === 'HR') return false;
-
-    const subCount = countSubNodes(el);
-
-    if (megaOnly) {
-        if (tag === 'IFRAME' || hasIframeInside(el)) return false;
-        return subCount >= megaThreshold;
-    }
-
-    if (tag === 'IFRAME') return true;
-    if (tag === 'DETAILS' || tag === 'TABLE') {
-        return subCount >= Math.max(5, Math.floor(minNodes / 2));
-    }
-    if (tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' || tag === 'MAIN' || tag === 'ASIDE' || tag === 'FORM') {
-        if (el.querySelector('iframe, style, table, svg')) return true;
-        if (subCount >= minNodes) return true;
-    }
-    return false;
-}
-
-function createPlaceholder(el, isRecentChar = false, mode = 'html') {
-    const tag = el.tagName.toLowerCase();
-    const nodeCount = countSubNodes(el) + 1;
-    let labelText;
-    if (tag === 'iframe' || mode === 'iframe') {
-        labelText = '已收起旧角色楼层内嵌网页 (iframe)';
-    } else if (isRecentChar) {
-        labelText = `已折叠超重纯HTML面板 (${nodeCount} 节点)`;
-    } else {
-        labelText = `已无损隐藏旧楼状态栏 (${nodeCount} 节点，点此秒开)`;
-    }
-
+function createPlaceholder(el, mode = 'iframe') {
+    const isIframe = mode === 'iframe';
     const box = document.createElement('div');
     box.className = 'st-mpb-collapsed-box';
     box.setAttribute('role', 'button');
@@ -462,7 +333,9 @@ function createPlaceholder(el, isRecentChar = false, mode = 'html') {
 
     const label = document.createElement('span');
     label.className = 'st-mpb-collapsed-label';
-    label.textContent = `⚡ ${labelText}`;
+    label.textContent = isIframe
+        ? '⚡ 已收起旧楼内嵌网页 (iframe，点击展开)'
+        : '⚡ 已无损隐藏旧楼状态栏（点击秒开）';
 
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -475,57 +348,134 @@ function createPlaceholder(el, isRecentChar = false, mode = 'html') {
     const expand = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        el.dataset.mpbExpanded = '1';
-        restorePlaceholder(box, true, isRecentChar);
-        refreshStatsUI();
+        el.dataset.stMpbExpanded = '1';
+        restorePlaceholder(box, true);
     };
     box.addEventListener('click', expand);
 
-    storedNodes.set(box, { el, mode });
+    storedIframes.set(box, { el, mode });
     return box;
 }
 
-function collapseHeavyBlocksInContainer(textContainer, { minNodes, megaOnly, megaThreshold }) {
-    if (!textContainer) return;
+function collapseTargetElement(el, mode = 'iframe') {
+    if (!el || !el.isConnected || !el.parentNode) return;
+    if (el.dataset.stMpbHidden === '1' || el.dataset.stMpbExpanded === '1') return;
 
-    if (!megaOnly) {
-        const iframes = Array.from(textContainer.querySelectorAll('iframe'));
+    // 关键性能优化：绝不调用 getBoundingClientRect() 或全子树节点统计，零同步回流
+    const placeholder = createPlaceholder(el, mode);
+    if (mode === 'iframe') {
+        el.classList.add('st-mpb-iframe-collapsed');
+    } else {
+        el.classList.add('st-mpb-html-collapsed');
+    }
+    el.dataset.stMpbHidden = '1';
+    el.parentNode.insertBefore(placeholder, el);
+}
+
+function restorePlaceholder(placeholder, addRecollapseBar = false) {
+    const entry = storedIframes.get(placeholder);
+    if (!entry || !entry.el) return;
+
+    const { el, mode } = entry;
+    if (mode === 'iframe') {
+        el.classList.remove('st-mpb-iframe-collapsed');
+        delete el.dataset.stMpbHidden;
+        if (placeholder.parentNode) placeholder.remove();
+        storedIframes.delete(placeholder);
+        wakeUpIframeOnExpand(el);
+    } else {
+        el.classList.remove('st-mpb-html-collapsed');
+        delete el.dataset.stMpbHidden;
+        if (placeholder.parentNode) placeholder.remove();
+        storedIframes.delete(placeholder);
+    }
+
+    if (addRecollapseBar && el.parentNode) {
+        if (el.previousElementSibling?.classList.contains('st-mpb-recollapse-bar')) {
+            el.previousElementSibling.remove();
+        }
+        const bar = createRecollapseBar(el, mode);
+        el.parentNode.insertBefore(bar, el);
+    }
+}
+
+function restoreAllCollapsed(scope = document) {
+    if (!scope || typeof scope.querySelectorAll !== 'function') return;
+    removeRecollapseBars(scope);
+    const placeholders = scope.querySelectorAll('.st-mpb-collapsed-box');
+    placeholders.forEach((ph) => restorePlaceholder(ph, false));
+    scope.querySelectorAll('.st-mpb-html-collapsed').forEach((el) => {
+        el.classList.remove('st-mpb-html-collapsed');
+        delete el.dataset.stMpbHidden;
+    });
+    scope.querySelectorAll('.st-mpb-iframe-collapsed').forEach((el) => {
+        el.classList.remove('st-mpb-iframe-collapsed');
+        delete el.dataset.stMpbHidden;
+    });
+}
+
+// 极速浅层特征判断：仅识别明确的状态栏/重型纯 HTML 块，不做全子树计数，绝不误伤普通正文段落
+function isLightweightStatusBlock(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.classList.contains('st-mpb-collapsed-box') || el.classList.contains('st-mpb-recollapse-bar')) return false;
+    if (isThirdPartyPlaceholder(el)) return false;
+    if (el.dataset && (el.dataset.stMpbExpanded === '1' || el.dataset.stMpbHidden === '1')) return false;
+
+    const tag = el.tagName;
+    if (tag === 'P' || tag === 'SPAN' || tag === 'BR' || tag === 'HR' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'IFRAME') {
+        return false;
+    }
+    // 如果内部包含 iframe，交给 iframe 折叠路径处理，避免双重包裹
+    if (el.querySelector && el.querySelector('iframe')) return false;
+
+    if (tag === 'DETAILS' || tag === 'TABLE') return true;
+    if (tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' || tag === 'MAIN' || tag === 'ASIDE' || tag === 'FORM') {
+        if (el.querySelector('style, table, svg, details')) return true;
+        // 直接子元素较多且不含正文段落，通常为网格/卡片型纯 HTML 状态栏
+        if (el.children.length >= 6 && !el.querySelector('p')) return true;
+    }
+    return false;
+}
+
+function collapseContainerBlocks(contentEl, cfg) {
+    if (!contentEl) return;
+
+    if (cfg.collapseOldIframes) {
+        const iframes = contentEl.querySelectorAll('iframe');
         for (const iframe of iframes) {
-            if (!iframe.isConnected || iframe.dataset.mpbExpanded === '1' || iframe.dataset.mpbHidden === '1') continue;
-            collapseElement(iframe, false);
+            collapseTargetElement(iframe, 'iframe');
         }
     }
 
-    const children = Array.from(textContainer.children);
-    for (const child of children) {
-        if (!child.isConnected) continue;
-        if (child.classList.contains('st-mpb-collapsed-box') || child.classList.contains('st-mpb-recollapse-bar')) continue;
-        if (isThirdPartyPlaceholder(child)) continue;
+    if (cfg.collapseOldHtml) {
+        const children = Array.from(contentEl.children);
+        for (const child of children) {
+            if (!child.isConnected) continue;
+            if (child.classList.contains('st-mpb-collapsed-box') || child.classList.contains('st-mpb-recollapse-bar')) continue;
+            if (isThirdPartyPlaceholder(child)) continue;
 
-        if (
-            (child.tagName === 'DIV' || child.tagName === 'SECTION')
-            && child.children.length >= 2
-            && child.querySelector('p')
-            && countSubNodes(child) >= Math.max(minNodes, 20)
-        ) {
-            const subChildren = Array.from(child.children);
-            let collapsedAnyChild = false;
-            for (const sub of subChildren) {
-                if (!sub.isConnected || sub.tagName === 'P') continue;
-                if (isHeavyElement(sub, minNodes, megaOnly, megaThreshold)) {
-                    collapseElement(sub, megaOnly);
-                    collapsedAnyChild = true;
+            // 若外层容器同时包了正文 <p> 和状态栏子块，只折叠非 <p> 的状态栏子块
+            if ((child.tagName === 'DIV' || child.tagName === 'SECTION') && child.children.length >= 2 && child.querySelector('p')) {
+                const subChildren = Array.from(child.children);
+                let foldedChild = false;
+                for (const sub of subChildren) {
+                    if (!sub.isConnected || sub.tagName === 'P') continue;
+                    if (isLightweightStatusBlock(sub)) {
+                        collapseTargetElement(sub, 'html');
+                        foldedChild = true;
+                    }
                 }
+                if (foldedChild) continue;
             }
-            if (collapsedAnyChild) continue;
-        }
 
-        if (isHeavyElement(child, minNodes, megaOnly, megaThreshold)) {
-            collapseElement(child, megaOnly);
+            if (isLightweightStatusBlock(child)) {
+                collapseTargetElement(child, 'html');
+            }
         }
     }
 }
 
+// 计算需要保留完整渲染的最新 N 个角色楼层 (A) 的 mesid 集合
 function getProtectedCharMesIds(keepCharCount) {
     const protectedSet = new Set();
     if (keepCharCount <= 0) return protectedSet;
@@ -559,44 +509,22 @@ function getProtectedCharMesIds(keepCharCount) {
     return protectedSet;
 }
 
-function processSingleMessageContent(contentEl, mesid) {
-    const cfg = getSettings();
-    if (!cfg.enabled || !cfg.collapseOldHtml || !contentEl) return;
-    if (isGenerating) return;
 
-    const keepCharCount = Math.max(0, Number(cfg.keepRecentCharCount) || 0);
-    const minNodes = Math.max(4, Number(cfg.collapseMinNodes) || 12);
-    const megaThreshold = Math.max(50, Number(cfg.megaBlockThreshold) || 600);
-    const protectedIds = getProtectedCharMesIds(keepCharCount);
-
-    const isProtected = typeof mesid === 'number' && !Number.isNaN(mesid) && protectedIds.has(mesid);
-
-    if (!isProtected) {
-        collapseHeavyBlocksInContainer(contentEl, { minNodes, megaOnly: false, megaThreshold });
-    } else if (cfg.collapseMegaInRecent) {
-        collapseHeavyBlocksInContainer(contentEl, { minNodes, megaOnly: true, megaThreshold });
-    } else {
-        restoreAllCollapsed(contentEl);
-    }
-}
-
-function scanAndCollapseOldMessages() {
+function scanOldMessages() {
     const cfg = getSettings();
     const chatEl = document.getElementById('chat');
     if (!chatEl) return;
 
-    if (!cfg.enabled || !cfg.collapseOldHtml) {
+    if (!cfg.enabled || (!cfg.collapseOldIframes && !cfg.collapseOldHtml)) {
         restoreAllCollapsed(chatEl);
         return;
     }
     if (isGenerating) return;
 
     const keepCharCount = Math.max(0, Number(cfg.keepRecentCharCount) || 0);
-    const minNodes = Math.max(4, Number(cfg.collapseMinNodes) || 12);
-    const megaThreshold = Math.max(50, Number(cfg.megaBlockThreshold) || 600);
     const protectedIds = getProtectedCharMesIds(keepCharCount);
 
-    const messages = Array.from(chatEl.querySelectorAll('.mes'));
+    const messages = chatEl.querySelectorAll('.mes');
     for (const mes of messages) {
         const textContainer = mes.querySelector('.mes_text');
         if (!textContainer) continue;
@@ -605,68 +533,29 @@ function scanAndCollapseOldMessages() {
         const mesid = parseInt(mes.getAttribute('mesid'), 10);
         const isProtected = !isUser && !Number.isNaN(mesid) && protectedIds.has(mesid);
 
-        mes.classList.toggle('st-mpb-protected-mes', isProtected);
         if (isProtected) {
-            if (cfg.collapseMegaInRecent) {
-                collapseHeavyBlocksInContainer(textContainer, { minNodes, megaOnly: true, megaThreshold });
-            } else {
-                restoreAllCollapsed(textContainer);
-            }
+            restoreAllCollapsed(textContainer);
         } else {
-            collapseHeavyBlocksInContainer(textContainer, { minNodes, megaOnly: false, megaThreshold });
+            collapseContainerBlocks(textContainer, cfg);
         }
     }
 }
 
-function scheduleScan(delay = 220) {
+function scheduleScan(delay = 300) {
     if (isGenerating) return;
     if (scanTimer) clearTimeout(scanTimer);
     scanTimer = setTimeout(() => {
         scanTimer = null;
-        scanAndCollapseOldMessages();
+        scanOldMessages();
     }, delay);
 }
 
 // ----------------------------------------------------------------------------
-// TauriTavern 2.3.0 & 2.5.1 Bounded ChatSurface 官方 Hook 适配
+// 模块 B：生成态防误折保护（仅延迟旧楼收起，零 CSS 干扰）
 // ----------------------------------------------------------------------------
-export async function registerChatSurface() {
-    if (chatSurfaceRegistered) return;
-    try {
-        const api = window.__TAURITAVERN__?.api?.chatSurface;
-        if (!api || api.isManagedOwnershipRequired?.() !== true) {
-            return;
-        }
-        chatSurfaceRegistered = true;
-        api.registerParticipant({
-            id: `${MODULE_NAME}/dom-collapser`,
-            protocolVersion: api.protocolVersion,
-            didCommitContent({ content, mesid }) {
-                try {
-                    processSingleMessageContent(content, Number(mesid));
-                } catch (err) {
-                    console.warn('[ST-Mobile-Perf-Booster] didCommitContent warning:', err);
-                }
-                return () => {
-                    try {
-                        restoreAllCollapsed(content);
-                    } catch (_) {}
-                };
-            },
-        });
-        console.log('[ST-Mobile-Perf-Booster] 已接入 TauriTavern Bounded ChatSurface v1');
-    } catch (err) {
-        console.warn('[ST-Mobile-Perf-Booster] registerChatSurface skipped:', err);
-    }
-}
-
-// ----------------------------------------------------------------------------
-// 模块 B：生成态防误折保护（仅延迟旧楼收起，绝不暂停卡片动画） & 切后台自动休眠
-// ----------------------------------------------------------------------------
-let genWatchdogTimer = null;
-
 function resetGenerationState() {
     isGenerating = false;
+    releaseGenWakeLock();
     if (genWatchdogTimer) {
         clearTimeout(genWatchdogTimer);
         genWatchdogTimer = null;
@@ -675,22 +564,26 @@ function resetGenerationState() {
 
 function onGenerationStart() {
     isGenerating = true;
-    // 兜底保护：若中途断流/报错漏掉结束事件，最多 180 秒自动复位，防止旧楼永远不再收起
+    acquireGenWakeLock();
     if (genWatchdogTimer) clearTimeout(genWatchdogTimer);
     genWatchdogTimer = setTimeout(() => {
         genWatchdogTimer = null;
         isGenerating = false;
+        releaseGenWakeLock();
     }, 180000);
 }
 
 function onGenerationEnd() {
     resetGenerationState();
+    markChatDirty();
+    // 生成结束后立即兜底落盘一次，防止刚生成完立刻切后台丢最新一条
+    setTimeout(() => flushSaveIfDirty(true), 120);
     scheduleScan(750);
 }
 
 
 // ----------------------------------------------------------------------------
-// 模块 C：正则体检（已完整回退至 v1.5.0 稳定版，绝不搬运或修改原生正则面板 DOM）
+// 模块 C：双向正则体检（含“多选一”同类美化自动过滤 + 手动永久忽略）
 // ----------------------------------------------------------------------------
 function parseStRegex(findRegexStr, ctx) {
     if (!findRegexStr || typeof findRegexStr !== 'string') return null;
@@ -813,7 +706,6 @@ function runRegexAudit() {
 
     const allScripts = collectScopedRegexScripts(ctx, cfg);
 
-    // 收集全部分组（全局+预设+局部）当前已开启正则在每段文本上的命中区间，用于识别“多选一”同类美化
     const allEnabledScripts = collectScopedRegexScripts(ctx, {
         auditGlobalRegex: true,
         auditPresetRegex: true,
@@ -874,7 +766,6 @@ function runRegexAudit() {
                 continue;
             }
 
-            // 检查是否命中，且是否全部命中片段都已被其他“已开启”的同类正则覆盖（多选一美化）
             let anyHit = false;
             let hasUncoveredHit = false;
 
@@ -946,7 +837,7 @@ function runRegexAudit() {
             </div>
         `).join('');
         parts.push(`
-            <div class="st-mpb-section-title">🟢 已关闭但有未覆盖匹配 (${matchedDisabled.length} 条，可一键开启或点右侧忽略)</div>
+            <div class="st-mpb-section-title">🟢 已关闭但有未覆盖匹配 (${matchedDisabled.length} 条)</div>
             <div class="st-mpb-regex-list">${enableHtml}</div>
             <button id="st_mpb_regex_enable_picked" type="button" class="st-mpb-action-btn">🔔 一键开启所选命中正则</button>
         `);
@@ -1046,11 +937,10 @@ function applyRegexToggle(selector, sourceList, targetDisabled) {
         if (changedCount > 0) {
             window.toastr.success(`已安全${actionText} ${changedCount} 条正则并同步保存！`);
         } else {
-            window.toastr.info('未找到对应的正则开关（请确认原生正则扩展已加载）。');
+            window.toastr.info('未找到对应的正则开关（请先点开一次原生正则抽屉再试）。');
         }
     }
     runRegexAudit();
-    refreshStatsUI();
 }
 
 
@@ -1221,7 +1111,6 @@ function runRegexBenchmark() {
             }
         }
         runRegexBenchmark();
-    refreshStatsUI();
     });
 
     document.getElementById('st_mpb_bench_close_box')?.addEventListener('click', () => {
@@ -1230,7 +1119,7 @@ function runRegexBenchmark() {
 }
 
 // ----------------------------------------------------------------------------
-// 模块 D：全页 DOM 大户 + 单个拓展/插件 DOM 精确透视排行
+// 模块 D：按需 DOM 体检 & iOS 友好 Swipe 瘦身（平时 0 后台开销）
 // ----------------------------------------------------------------------------
 function escapeHtml(str) {
     return String(str || '')
@@ -1250,7 +1139,6 @@ function describeEl(el) {
         const cls = el.className.trim().split(/\s+/).slice(0, 2).join('.');
         s += `.${cls}`;
     } else {
-        // 匿名容器尝试提取内部第一个有 ID 的子节点或短标题，方便辨认插件
         const innerIdEl = el.querySelector('[id]');
         if (innerIdEl && innerIdEl.id) {
             s += ` (含 #${innerIdEl.id.slice(0, 24)})`;
@@ -1273,8 +1161,26 @@ function extractExtensionLabel(el) {
     return describeEl(el);
 }
 
-function collectPerExtensionDomRank() {
-    const items = [];
+function refreshStatsUI() {
+    const box = document.getElementById('st_mpb_stats_box');
+    if (!box) return;
+
+    const ctx = getContextSafe();
+    const env = detectEnv();
+    const chatArr = (ctx && Array.isArray(ctx.chat)) ? ctx.chat : [];
+    const domNodes = document.getElementsByTagName('*').length;
+    const renderedMes = document.querySelectorAll('#chat .mes').length;
+    const collapsedCount = document.querySelectorAll('#chat .st-mpb-collapsed-box').length;
+    const activeIframes = document.querySelectorAll('#chat iframe:not(.st-mpb-iframe-collapsed)').length;
+
+    let hiddenSwipes = 0;
+    for (const msg of chatArr) {
+        if (msg && Array.isArray(msg.swipes) && msg.swipes.length > 1) {
+            hiddenSwipes += (msg.swipes.length - 1);
+        }
+    }
+
+    const extItems = [];
     const containers = [
         document.getElementById('extensions_settings'),
         document.getElementById('extensions_settings2'),
@@ -1286,11 +1192,7 @@ function collectPerExtensionDomRank() {
             const count = child.getElementsByTagName('*').length + 1;
             const name = extractExtensionLabel(child);
             const isSelf = child.id === PANEL_ID;
-            items.push({
-                name: isSelf ? `${name} (本助手)` : name,
-                count,
-                source: '设置面板',
-            });
+            extItems.push({ name: isSelf ? `${name} (本助手)` : name, count, source: '设置面板' });
         }
     }
 
@@ -1299,138 +1201,24 @@ function collectPerExtensionDomRank() {
         if (child.id && KNOWN_HOST_TOP_IDS.has(child.id)) continue;
         const count = child.getElementsByTagName('*').length + 1;
         if (count >= 150) {
-            items.push({
-                name: describeEl(child),
-                count,
-                source: '顶层浮层',
-            });
+            extItems.push({ name: describeEl(child), count, source: '顶层浮层' });
         }
     }
+    extItems.sort((a, b) => b.count - a.count);
 
-    items.sort((a, b) => b.count - a.count);
-    return items;
-}
+    const extHtml = extItems.slice(0, 8).map((x) => {
+        const badge = x.count >= 1500 ? '🔴' : (x.count >= 500 ? '🟡' : '🟢');
+        return `<li>${badge} ${escapeHtml(x.name)} <span style="opacity:0.7;">[${x.source}]</span>：<b>${x.count}</b></li>`;
+    }).join('');
 
-function collectDomOffenders() {
-    const buckets = [
-        { name: '拓展设置区 (#extensions_settings*)', els: [document.getElementById('extensions_settings'), document.getElementById('extensions_settings2')] },
-        { name: '聊天消息区 (#chat)', el: document.getElementById('chat') },
-        { name: '预设/提示词面板 (#left-nav-panel)', el: document.getElementById('left-nav-panel') },
-        { name: '世界书条目 (#world_popup_entries_list)', el: document.getElementById('world_popup_entries_list') },
-        { name: '角色卡列表 (#rm_print_characters_block)', el: document.getElementById('rm_print_characters_block') },
-        { name: 'API连接面板 (#rm_api_block)', el: document.getElementById('rm_api_block') },
-        { name: '高级格式化A (#AdvancedFormatting)', el: document.getElementById('AdvancedFormatting') },
-        { name: 'UI美化设置 (#user-settings-block)', el: document.getElementById('user-settings-block') },
-        { name: '背景图库 (#Backgrounds)', el: document.getElementById('Backgrounds') },
-        { name: 'User人设 (#PersonaManagement)', el: document.getElementById('PersonaManagement') },
-    ];
-
-    const results = [];
-    for (const b of buckets) {
-        let count = 0;
-        if (b.el) {
-            count = b.el.getElementsByTagName('*').length;
-        } else if (Array.isArray(b.els)) {
-            for (const item of b.els) {
-                if (item) count += item.getElementsByTagName('*').length;
-            }
-        }
-        results.push({ name: b.name, count });
-    }
-
-    for (const child of Array.from(document.body.children)) {
-        if (!child || child.nodeType !== 1) continue;
-        if (child.id && KNOWN_HOST_TOP_IDS.has(child.id)) continue;
-        const c = child.getElementsByTagName('*').length;
-        if (c >= 600) {
-            results.push({ name: `外部挂载 (${describeEl(child)})`, count: c });
-        }
-    }
-
-    let maxMesNodes = 0;
-    let maxMesId = '';
-    document.querySelectorAll('#chat .mes').forEach((mes) => {
-        const c = mes.getElementsByTagName('*').length;
-        if (c > maxMesNodes) {
-            maxMesNodes = c;
-            maxMesId = mes.getAttribute('mesid') || '?';
-        }
-    });
-
-    results.sort((a, b) => b.count - a.count);
-    return { topList: results, maxMesNodes, maxMesId };
-}
-
-function collectDiagnostics() {
-    const ctx = getContextSafe();
-    const chatArr = (ctx && Array.isArray(ctx.chat)) ? ctx.chat : [];
-    const domNodes = document.getElementsByTagName('*').length;
-    const renderedMes = document.querySelectorAll('#chat .mes').length;
-    const collapsedBoxes = document.querySelectorAll('#chat .st-mpb-collapsed-box').length;
-
-    let hiddenSwipes = 0;
-    let totalChars = 0;
-    for (const msg of chatArr) {
-        if (!msg) continue;
-        if (typeof msg.mes === 'string') totalChars += msg.mes.length;
-        if (Array.isArray(msg.swipes) && msg.swipes.length > 1) {
-            hiddenSwipes += (msg.swipes.length - 1);
-            for (const s of msg.swipes) {
-                if (typeof s === 'string') totalChars += s.length;
-            }
-        }
-    }
-    const approxKB = Math.round((totalChars * 2) / 1024);
-    const offenders = collectDomOffenders();
-    const extRank = collectPerExtensionDomRank();
-
-    return {
-        domNodes,
-        renderedMes,
-        collapsedBoxes,
-        chatLength: chatArr.length,
-        hiddenSwipes,
-        approxKB,
-        offenders,
-        extRank,
-    };
-}
-
-function refreshStatsUI() {
-    const box = document.getElementById('st_mpb_stats_box');
-    if (!box) return;
-    const d = collectDiagnostics();
-    const env = detectEnv();
-    const domWarn = d.domNodes > 15000 ? ' 🔴过高' : (d.domNodes > 8000 ? ' ⚠️偏高' : ' ✅健康');
-    const swipeWarn = d.hiddenSwipes > 30 ? ' ⚠️建议清理' : '';
-    const windowNote = env.isTauri ? '（当前窗口）' : '';
-
-    const topHtml = d.offenders.topList
-        .filter((x) => x.count > 0)
-        .slice(0, 5)
-        .map((x) => `<li>${escapeHtml(x.name)}：<b>${x.count}</b></li>`)
-        .join('');
-
-    const extHtml = d.extRank
-        .slice(0, 10)
-        .map((x) => {
-            const badge = x.count >= 1500 ? '🔴' : (x.count >= 500 ? '🟡' : '🟢');
-            return `<li>${badge} ${escapeHtml(x.name)} <span style="opacity:0.7;">[${x.source}]</span>：<b>${x.count}</b></li>`;
-        })
-        .join('');
-
-    const heaviestLine = d.offenders.maxMesNodes > 0
-        ? `<div>最重单楼：第 <b>${escapeHtml(d.offenders.maxMesId)}</b> 楼（<b>${d.offenders.maxMesNodes}</b> 节点）</div>`
-        : '';
+    const domWarn = domNodes > 15000 ? ' 🔴过高' : (domNodes > 8000 ? ' ⚠️偏高' : ' ✅健康');
+    const windowNote = '';
 
     box.innerHTML = [
-        `<div>页面总 DOM 节点：<b>${d.domNodes}</b>${domWarn}</div>`,
-        `<div>已渲染楼层：<b>${d.renderedMes}</b> 楼 ｜ 已收起面板：<b>${d.collapsedBoxes}</b> 处</div>`,
-        heaviestLine,
-        `<div>载入楼层${windowNote}：<b>${d.chatLength}</b> 楼 ｜ 预估文本：<b>${d.approxKB} KB</b></div>`,
-        `<div>隐藏 Swipe 分支${windowNote}：<b>${d.hiddenSwipes}</b> 条${swipeWarn}</div>`,
-        topHtml ? `<div class="st-mpb-section-title">📊 页面区域 DOM 排行 Top 5</div><ul class="st-mpb-top-list">${topHtml}</ul>` : '',
-        extHtml ? `<div class="st-mpb-section-title">🔌 单个拓展/浮层 DOM 排行 Top 10</div><ul class="st-mpb-top-list">${extHtml}</ul>` : '',
+        `<div>页面总 DOM 节点：<b>${domNodes}</b>${domWarn}</div>`,
+        `<div>已挂载楼层：<b>${renderedMes}</b> 楼 ｜ 活动 iframe：<b>${activeIframes}</b> ｜ 已收起：<b>${collapsedCount}</b></div>`,
+        `<div>载入楼层${windowNote}：<b>${chatArr.length}</b> 楼 ｜ 隐藏 Swipe：<b>${hiddenSwipes}</b> 条</div>`,
+        extHtml ? `<div class="st-mpb-section-title">🔌 单个拓展/浮层 DOM 排行 Top 8</div><ul class="st-mpb-top-list">${extHtml}</ul>` : '',
     ].join('');
 }
 
@@ -1452,7 +1240,7 @@ async function cleanHiddenSwipes(btnEl) {
     }
 
     if (count === 0) {
-        if (window.toastr) window.toastr.info('当前没有多余的隐藏 Swipe 分支。');
+        if (window.toastr) window.toastr.info('当前窗口没有多余的隐藏 Swipe 分支。');
         return;
     }
 
@@ -1494,10 +1282,130 @@ async function cleanHiddenSwipes(btnEl) {
     }
 }
 
+
+// ----------------------------------------------------------------------------
+// 模块 E：手动暂停无限循环动画（仅点击时生效，绝不自动干预渲染或折叠栏动画）
+// ----------------------------------------------------------------------------
+function pauseInfiniteAnimationsOnce() {
+    let paused = 0;
+    try {
+        if (typeof document.getAnimations === 'function') {
+            for (const a of document.getAnimations()) {
+                if (a.playState !== 'running') continue;
+                const timing = a.effect?.getComputedTiming?.();
+                if (timing && timing.iterations === Infinity) {
+                    a.pause();
+                    paused++;
+                }
+            }
+        }
+    } catch (_) {}
+    if (window.toastr) {
+        if (paused > 0) {
+            window.toastr.success(`已暂停当前 ${paused} 个无限循环动画。`);
+        } else {
+            window.toastr.info('当前没有正在运行的无限循环动画。');
+        }
+    }
+}
+
+
+// ----------------------------------------------------------------------------
+// 模块 F：切后台秒存防丢消息（变动标记+冷却） & 生成期防息屏（零定时、不碰音频）
+// ----------------------------------------------------------------------------
+let chatDirty = false;
+let isFlushingSave = false;
+let lastFlushSaveTs = 0;
+let wakeLockSentinel = null;
+const FLUSH_SAVE_COOLDOWN_MS = 3500;
+
+function markChatDirty() {
+    chatDirty = true;
+}
+
+function clearChatDirty() {
+    chatDirty = false;
+}
+
+function flushSaveIfDirty(forceImmediate = false) {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.flushSaveOnHide) return;
+    if (!chatDirty || isFlushingSave) return;
+
+    const now = Date.now();
+    if (!forceImmediate && now - lastFlushSaveTs < FLUSH_SAVE_COOLDOWN_MS) return;
+
+    const ctx = getContextSafe();
+    if (!ctx || !Array.isArray(ctx.chat) || ctx.chat.length === 0) {
+        chatDirty = false;
+        return;
+    }
+
+    const saveFn = typeof ctx.saveChatConditional === 'function'
+        ? ctx.saveChatConditional
+        : (typeof ctx.saveChat === 'function' ? ctx.saveChat : null);
+    if (!saveFn) return;
+
+    chatDirty = false;
+    isFlushingSave = true;
+    lastFlushSaveTs = now;
+    try {
+        const res = saveFn.call(ctx);
+        if (res && typeof res.finally === 'function') {
+            res.finally(() => { isFlushingSave = false; });
+        } else {
+            isFlushingSave = false;
+        }
+    } catch (_) {
+        isFlushingSave = false;
+    }
+}
+
+async function acquireGenWakeLock() {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.wakeLockOnGen) return;
+    if (document.visibilityState !== 'visible') return;
+    if (!navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+    if (wakeLockSentinel && !wakeLockSentinel.released) return;
+
+    try {
+        const sentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel = sentinel;
+        sentinel.addEventListener('release', () => {
+            if (wakeLockSentinel === sentinel) {
+                wakeLockSentinel = null;
+            }
+        });
+    } catch (_) {}
+}
+
+function releaseGenWakeLock() {
+    const sentinel = wakeLockSentinel;
+    wakeLockSentinel = null;
+    if (sentinel && !sentinel.released && typeof sentinel.release === 'function') {
+        try {
+            sentinel.release().catch(() => {});
+        } catch (_) {}
+    }
+}
+
+function onPageHideOrBackground() {
+    // 仅在聊天确实有未落盘变动时触发一次存盘，绝不碰任何音频/媒体播放
+    flushSaveIfDirty(false);
+    releaseGenWakeLock();
+}
+
+function onVisibilityChangeForSaveAndWake() {
+    if (document.visibilityState === 'hidden') {
+        onPageHideOrBackground();
+    } else if (document.visibilityState === 'visible' && isGenerating) {
+        acquireGenWakeLock();
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 设置面板 UI 构建
 // ----------------------------------------------------------------------------
-
 function buildSettingsPanel() {
     if (document.getElementById(PANEL_ID)) return;
 
@@ -1507,8 +1415,8 @@ function buildSettingsPanel() {
 
     const cfg = getSettings();
     const env = detectEnv();
-    const hostLabel = env.isTauri ? 'TauriTavern' : 'SillyTavern / SD';
-    const osLabel = env.isIOS ? 'iOS' : (env.isAndroid ? 'Android' : 'Web');
+    const hostLabel = env.isSD ? 'SillyDroid' : 'SillyTavern';
+    const osLabel = env.isIOS ? 'iOS' : (env.isAndroid ? 'Android' : 'Desktop');
 
     const toggleRow = (id, label, checked) => `
         <label class="st-mpb-item">
@@ -1522,40 +1430,29 @@ function buildSettingsPanel() {
     const html = `
 <div id="${PANEL_ID}" class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-        <b>移动端性能助手</b>
+        <b>ST 移动性能助手</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
         <div class="st-mpb-settings-group">
             <div class="st-mpb-env-bar">
                 <span><span class="st-mpb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="st-mpb-env-tag">v2.1</span>
+                <span class="st-mpb-env-tag">v2.2.0</span>
             </div>
 
             <div class="st-mpb-card">
                 <div class="st-mpb-card-title">核心优化</div>
                 ${toggleRow('st_mpb_enabled', '总开关', cfg.enabled)}
-                ${toggleRow('st_mpb_gpu_safe', 'GPU 减负模式', cfg.gpuSafeMode)}
-                ${toggleRow('st_mpb_ime_smooth', '键盘顺滑优化', cfg.imeSmoothMode)}
-                ${toggleRow('st_mpb_panel_opt', '顶栏抽屉优化', cfg.panelListOpt)}
-                ${toggleRow('st_mpb_cv', '屏外楼层休眠', cfg.contentVisibility)}
-            </div>
-
-            <div class="st-mpb-card">
-                <div class="st-mpb-card-title">楼层收起</div>
-                ${toggleRow('st_mpb_collapse_html', '收起旧楼状态栏 / iframe', cfg.collapseOldHtml)}
+                ${toggleRow('st_mpb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
+                ${toggleRow('st_mpb_noop_guard', '防插件空转拦截', cfg.noopDomGuard)}
+                ${toggleRow('st_mpb_gpu_cool', '温和 GPU 降温', cfg.gentleGpuCool)}
+                ${toggleRow('st_mpb_flush_save', '切后台秒存防丢消息', cfg.flushSaveOnHide)}
+                ${toggleRow('st_mpb_wake_lock', '生成期防息屏', cfg.wakeLockOnGen)}
+                ${toggleRow('st_mpb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
+                ${toggleRow('st_mpb_collapse_html', '收起旧楼纯 HTML 状态栏', cfg.collapseOldHtml)}
                 <div class="st-mpb-item">
                     <label class="st-mpb-item-label" for="st_mpb_keep_recent_char">保留最新角色楼层</label>
                     <input id="st_mpb_keep_recent_char" class="st-mpb-num-input" type="number" min="0" max="20" value="${cfg.keepRecentCharCount}" />
-                </div>
-                <div class="st-mpb-item">
-                    <label class="st-mpb-item-label" for="st_mpb_min_nodes">旧楼折叠节点阈值</label>
-                    <input id="st_mpb_min_nodes" class="st-mpb-num-input" type="number" min="4" max="200" value="${cfg.collapseMinNodes}" />
-                </div>
-                ${toggleRow('st_mpb_collapse_mega', '折叠最新楼超重纯 HTML', cfg.collapseMegaInRecent)}
-                <div class="st-mpb-item">
-                    <label class="st-mpb-item-label" for="st_mpb_mega_threshold">超重纯 HTML 阈值</label>
-                    <input id="st_mpb_mega_threshold" class="st-mpb-num-input" type="number" min="100" max="5000" value="${cfg.megaBlockThreshold}" />
                 </div>
             </div>
 
@@ -1577,11 +1474,12 @@ function buildSettingsPanel() {
 
             <div class="st-mpb-btn-grid">
                 <button id="st_mpb_btn_refresh" type="button" class="st-mpb-action-btn">刷新诊断</button>
+                <button id="st_mpb_btn_pause_anim" type="button" class="st-mpb-action-btn">暂停无限动画</button>
                 <button id="st_mpb_btn_regex_audit" type="button" class="st-mpb-action-btn">体检正则</button>
                 <button id="st_mpb_btn_regex_bench" type="button" class="st-mpb-action-btn">正则测速</button>
-                <button id="st_mpb_btn_clean_swipes" type="button" class="st-mpb-action-btn">清理隐藏分支</button>
                 <button id="st_mpb_btn_rescan" type="button" class="st-mpb-action-btn">收起旧楼</button>
                 <button id="st_mpb_btn_expand_all" type="button" class="st-mpb-action-btn">全部展开</button>
+                <button id="st_mpb_btn_clean_swipes" type="button" class="st-mpb-action-btn st-mpb-span-2">清理隐藏分支</button>
             </div>
         </div>
     </div>
@@ -1617,17 +1515,21 @@ function buildSettingsPanel() {
 
     bindCheckbox('st_mpb_enabled', 'enabled', () => {
         applyBodyClasses();
+        if (!getSettings().enabled) releaseGenWakeLock();
         scheduleScan(50);
     });
-    bindCheckbox('st_mpb_gpu_safe', 'gpuSafeMode', applyBodyClasses);
-    bindCheckbox('st_mpb_ime_smooth', 'imeSmoothMode', applyBodyClasses);
-    bindCheckbox('st_mpb_panel_opt', 'panelListOpt', applyBodyClasses);
-    bindCheckbox('st_mpb_cv', 'contentVisibility', applyBodyClasses);
-    bindCheckbox('st_mpb_collapse_html', 'collapseOldHtml', () => scheduleScan(50));
-    bindCheckbox('st_mpb_collapse_mega', 'collapseMegaInRecent', () => {
-        restoreAllCollapsed();
-        scheduleScan(50);
+    bindCheckbox('st_mpb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
+    bindCheckbox('st_mpb_noop_guard', 'noopDomGuard', applyBodyClasses);
+    bindCheckbox('st_mpb_gpu_cool', 'gentleGpuCool', applyBodyClasses);
+    bindCheckbox('st_mpb_flush_save', 'flushSaveOnHide', () => {
+        if (!getSettings().flushSaveOnHide) clearChatDirty();
     });
+    bindCheckbox('st_mpb_wake_lock', 'wakeLockOnGen', () => {
+        if (!getSettings().wakeLockOnGen) releaseGenWakeLock();
+        else if (isGenerating) acquireGenWakeLock();
+    });
+    bindCheckbox('st_mpb_collapse_iframes', 'collapseOldIframes', () => { restoreAllCollapsed(); scheduleScan(50); });
+    bindCheckbox('st_mpb_collapse_html', 'collapseOldHtml', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('st_mpb_keep_last_swipe', 'keepLastSwipeOnClean');
     bindCheckbox('st_mpb_audit_global', 'auditGlobalRegex');
     bindCheckbox('st_mpb_audit_preset', 'auditPresetRegex');
@@ -1637,48 +1539,30 @@ function buildSettingsPanel() {
         restoreAllCollapsed();
         scheduleScan(50);
     });
-    bindNumber('st_mpb_min_nodes', 'collapseMinNodes', 4, 200, () => {
-        restoreAllCollapsed();
-        scheduleScan(50);
-    });
-    bindNumber('st_mpb_mega_threshold', 'megaBlockThreshold', 100, 5000, () => {
-        restoreAllCollapsed();
-        scheduleScan(50);
-    });
 
+    document.getElementById('st_mpb_btn_pause_anim')?.addEventListener('click', pauseInfiniteAnimationsOnce);
     document.getElementById('st_mpb_btn_refresh')?.addEventListener('click', refreshStatsUI);
     document.getElementById('st_mpb_btn_regex_audit')?.addEventListener('click', runRegexAudit);
     document.getElementById('st_mpb_btn_regex_bench')?.addEventListener('click', runRegexBenchmark);
     document.getElementById('st_mpb_btn_rescan')?.addEventListener('click', () => {
         removeRecollapseBars(document.getElementById('chat') || document);
-        document.querySelectorAll('#chat [data-mpb-expanded]').forEach((el) => {
-            delete el.dataset.mpbExpanded;
+        document.querySelectorAll('#chat [data-st-mpb-expanded]').forEach((el) => {
+            delete el.dataset.stMpbExpanded;
         });
-        scanAndCollapseOldMessages();
-        refreshStatsUI();
+        scanOldMessages();
     });
     document.getElementById('st_mpb_btn_expand_all')?.addEventListener('click', () => {
         restoreAllCollapsed();
-        refreshStatsUI();
     });
     const cleanBtn = document.getElementById('st_mpb_btn_clean_swipes');
     cleanBtn?.addEventListener('click', () => cleanHiddenSwipes(cleanBtn));
-
-    refreshStatsUI();
 }
 
 // ----------------------------------------------------------------------------
-// 初始化入口（兼容 TauriTavern 2.3.0 / 2.5.1 延迟激活与 SillyTavern 1.19.x）
+// 初始化入口（适配 SillyDroid / 原版 SillyTavern / 云酒馆）
 // ----------------------------------------------------------------------------
 async function init() {
     if (isInitialized) return;
-
-    const ttReady = window.__TAURITAVERN__?.ready || window.__TAURITAVERN_MAIN_READY__;
-    if (ttReady && typeof ttReady.then === 'function') {
-        try {
-            await ttReady;
-        } catch (_) {}
-    }
 
     const ctx = getContextSafe();
     if (!ctx) return;
@@ -1687,36 +1571,24 @@ async function init() {
     const env = detectEnv();
     applyBodyClasses();
     buildSettingsPanel();
-    setupImeGuard();
-    setupChatInteractGuard();
 
     const { eventSource, event_types } = ctx;
     if (eventSource && event_types) {
-        if (!env.isBoundedSurface) {
-            const scanEvents = [
-                event_types.CHAT_CHANGED,
-                event_types.CHAT_LOADED,
-                event_types.CHARACTER_MESSAGE_RENDERED,
-                event_types.USER_MESSAGE_RENDERED,
-                event_types.MORE_MESSAGES_LOADED,
-                event_types.MESSAGE_SWIPED,
-                event_types.MESSAGE_UPDATED,
-                event_types.MESSAGE_EDITED,
-                event_types.MESSAGE_DELETED,
-            ].filter(Boolean);
+        const scanEvents = [
+            event_types.CHAT_CHANGED,
+            event_types.CHAT_LOADED,
+            event_types.CHARACTER_MESSAGE_RENDERED,
+            event_types.MORE_MESSAGES_LOADED,
+            event_types.MESSAGE_SWIPED,
+        ].filter(Boolean);
 
-            for (const ev of scanEvents) {
-                eventSource.on(ev, () => {
-                    if (ev === event_types.CHAT_CHANGED || ev === event_types.CHAT_LOADED) {
-                        resetGenerationState();
-                    }
-                    scheduleScan(240);
-                });
-            }
-        }
-
-        if (env.isBoundedSurface && event_types.CHAT_CHANGED) {
-            eventSource.on(event_types.CHAT_CHANGED, resetGenerationState);
+        for (const ev of scanEvents) {
+            eventSource.on(ev, () => {
+                if (ev === event_types.CHAT_CHANGED || ev === event_types.CHAT_LOADED) {
+                    resetGenerationState();
+                }
+                scheduleScan(300);
+            });
         }
 
         if (event_types.GENERATION_STARTED) {
@@ -1728,14 +1600,31 @@ async function init() {
         if (event_types.GENERATION_STOPPED) {
             eventSource.on(event_types.GENERATION_STOPPED, onGenerationEnd);
         }
+
+        // 变动标记：仅在聊天确实发生写入/编辑/切分支时标记待存
+        const dirtyEvents = [
+            event_types.MESSAGE_SENT,
+            event_types.MESSAGE_RECEIVED,
+            event_types.CHARACTER_MESSAGE_RENDERED,
+            event_types.MESSAGE_EDITED,
+            event_types.MESSAGE_SWIPED,
+        ].filter(Boolean);
+        for (const ev of dirtyEvents) {
+            eventSource.on(ev, markChatDirty);
+        }
+        if (event_types.CHAT_CHANGED) {
+            eventSource.on(event_types.CHAT_CHANGED, clearChatDirty);
+        }
+        if (event_types.CHAT_LOADED) {
+            eventSource.on(event_types.CHAT_LOADED, clearChatDirty);
+        }
     }
 
+    document.addEventListener('visibilitychange', onVisibilityChangeForSaveAndWake);
+    window.addEventListener('pagehide', onPageHideOrBackground);
 
-    if (!env.isBoundedSurface) {
-        scheduleScan(700);
-    }
-
-    console.log(`[ST-Mobile-Perf-Booster] v2.1.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    scheduleScan(700);
+    console.log(`[ST-Mobile-Perf-Booster] v2.2.0 已加载 (SD=${env.isSD}, Android=${env.isAndroid}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
