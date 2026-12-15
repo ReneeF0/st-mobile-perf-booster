@@ -19,7 +19,7 @@ const DEFAULT_SETTINGS = {
     ignoredRegexIds: [],
 };
 
-// 环境检测（适配 SillyDroid / 原版 SillyTavern / 云酒馆）
+// 环境检测（适配 SillyDroid / 原版 SillyTavern / 网页云酒馆）
 function detectEnv() {
     const ua = navigator.userAgent || '';
     const isIOS = /iPad|iPhone|iPod/.test(ua)
@@ -605,7 +605,6 @@ function getProtectedCharMesIds(keepCharCount) {
     }
     return protectedSet;
 }
-
 
 function scanOldMessages() {
     const cfg = getSettings();
@@ -1383,18 +1382,26 @@ async function cleanHiddenSwipes(btnEl) {
 
 
 // ----------------------------------------------------------------------------
-// 模块 E：手动暂停无限循环动画（CSS/Web 动画 + SVG 内置矢量动画）
+// 模块 E：按需精细动画管理（支持主页面、酒馆助手脚本、同源 iframe 的 CSS/SVG/装饰画布，
+//         按区域与动画名自动合并分组，支持文字预览、闪框定位、单条暂停/恢复）
 //         & 屏外楼层毛玻璃/动画自动减负（原生 IntersectionObserver，零定时器）
 // ----------------------------------------------------------------------------
 const SVG_SMIL_SELECTOR = 'animate, animateTransform, animateMotion, set';
 const OFFSCREEN_CLASS = 'st-mpb-offscreen';
+const CANVAS_PAUSED_CLASS = 'st-mpb-canvas-paused';
+const LOCATE_FLASH_CLASS = 'st-mpb-locate-flash';
 const OFFSCREEN_MARGIN = '350px 0px 350px 0px';
 
 let offscreenObserver = null;
 const observedCoolFloors = new WeakSet();
 const offscreenPausedAnims = new WeakMap();
 const offscreenPausedSvgs = new WeakMap();
-const manuallyPausedSvgs = new WeakSet();
+
+// 手动精细暂停追踪（仅记录被本助手手动暂停的实例，确保随时无损恢复）
+const manuallyPausedAnims = new Set();
+const manuallyPausedSvgs = new Set();
+const manuallyPausedCanvases = new Set();
+let lastScannedAnimGroups = [];
 
 function hasSvgSmilAnimation(svg) {
     if (!svg || typeof svg.pauseAnimations !== 'function') return false;
@@ -1403,6 +1410,103 @@ function hasSvgSmilAnimation(svg) {
     } catch (_) {
         return false;
     }
+}
+
+function getAnimTargetElement(anim) {
+    const target = anim?.effect?.target;
+    if (!target) return null;
+    return target.nodeType === 1 ? target : (target.parentElement || null);
+}
+
+function isInsideSelfPanel(el) {
+    return Boolean(el && typeof el.closest === 'function' && el.closest(`#${PANEL_ID}`));
+}
+
+function isElementInOffscreenCoolFloor(el) {
+    if (!el || typeof el.closest !== 'function') return null;
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.offscreenFloorCool) return null;
+    const mes = el.closest('#chat .mes');
+    if (mes && mes.classList.contains(OFFSCREEN_CLASS)) {
+        return mes;
+    }
+    return null;
+}
+
+function releaseSingleManualAnim(a) {
+    const el = getAnimTargetElement(a);
+    if (!el || !el.isConnected) return false;
+    const offMes = isElementInOffscreenCoolFloor(el);
+    if (offMes) {
+        let animSet = offscreenPausedAnims.get(offMes);
+        if (!animSet) {
+            animSet = new Set();
+            offscreenPausedAnims.set(offMes, animSet);
+        }
+        animSet.add(a);
+        return false;
+    }
+    try {
+        if (a.playState === 'paused') {
+            a.play();
+            return true;
+        }
+    } catch (_) {}
+    return false;
+}
+
+function releaseSingleManualSvg(svg) {
+    if (!svg || !svg.isConnected) return false;
+    const offMes = isElementInOffscreenCoolFloor(svg);
+    if (offMes) {
+        let svgSet = offscreenPausedSvgs.get(offMes);
+        if (!svgSet) {
+            svgSet = new Set();
+            offscreenPausedSvgs.set(offMes, svgSet);
+        }
+        svgSet.add(svg);
+        return false;
+    }
+    try {
+        if (typeof svg.unpauseAnimations === 'function') {
+            svg.unpauseAnimations();
+            return true;
+        }
+    } catch (_) {}
+    return false;
+}
+
+function updateAnimButtonBadge() {
+    const btn = document.getElementById('st_mpb_btn_pause_anim');
+    if (!btn) return;
+    const total = manuallyPausedAnims.size + manuallyPausedSvgs.size + manuallyPausedCanvases.size;
+    if (total > 0) {
+        btn.textContent = `动画管理 (停${total})`;
+        btn.classList.add('st-mpb-btn-active');
+    } else {
+        btn.textContent = '动画管理';
+        btn.classList.remove('st-mpb-btn-active');
+    }
+}
+
+function pruneDetachedManualAnims() {
+    for (const a of Array.from(manuallyPausedAnims)) {
+        const el = getAnimTargetElement(a);
+        if (!el || !el.isConnected || a.playState === 'idle') {
+            manuallyPausedAnims.delete(a);
+        }
+    }
+    for (const svg of Array.from(manuallyPausedSvgs)) {
+        if (!svg || !svg.isConnected) {
+            manuallyPausedSvgs.delete(svg);
+        }
+    }
+    for (const cv of Array.from(manuallyPausedCanvases)) {
+        if (!cv || !cv.isConnected) {
+            manuallyPausedCanvases.delete(cv);
+        }
+    }
+    updateAnimButtonBadge();
 }
 
 function coolOffscreenFloor(mes) {
@@ -1420,6 +1524,7 @@ function coolOffscreenFloor(mes) {
             const anims = mes.getAnimations({ subtree: true });
             for (let i = 0; i < anims.length; i++) {
                 const a = anims[i];
+                if (manuallyPausedAnims.has(a)) continue;
                 if (a.playState !== 'running') continue;
                 const timing = a.effect?.getComputedTiming?.();
                 if (timing && timing.iterations === Infinity) {
@@ -1462,6 +1567,7 @@ function wakeOnscreenFloor(mes) {
     const animSet = offscreenPausedAnims.get(mes);
     if (animSet) {
         for (const a of animSet) {
+            if (manuallyPausedAnims.has(a)) continue;
             try {
                 if (a.playState === 'paused') a.play();
             } catch (_) {}
@@ -1507,28 +1613,6 @@ function ensureOffscreenObserver() {
     return offscreenObserver;
 }
 
-function observeFloorForCool(mes) {
-    if (!mes || mes.nodeType !== 1) return;
-    const cfg = getSettings();
-    if (!cfg.enabled || !cfg.offscreenFloorCool) {
-        wakeOnscreenFloor(mes);
-        return;
-    }
-    const obs = ensureOffscreenObserver();
-    if (!obs || observedCoolFloors.has(mes)) return;
-    observedCoolFloors.add(mes);
-    obs.observe(mes);
-}
-
-function unobserveFloorForCool(mes) {
-    if (!mes) return;
-    if (offscreenObserver) {
-        try { offscreenObserver.unobserve(mes); } catch (_) {}
-    }
-    observedCoolFloors.delete(mes);
-    wakeOnscreenFloor(mes);
-}
-
 function teardownOffscreenCool() {
     if (offscreenObserver) {
         try { offscreenObserver.disconnect(); } catch (_) {}
@@ -1566,55 +1650,564 @@ function syncOffscreenFloorCool() {
     }
 }
 
-function pauseInfiniteAnimationsOnce() {
-    let pausedCss = 0;
-    let pausedSvg = 0;
+// ---------- 按需精细动画扫描、分组、定位与单条开关 ----------
+const ANIM_NAME_HINTS = [
+    [/snow|flake/i, '飘雪动效'],
+    [/sakura|petal|blossom|flower/i, '落花动效'],
+    [/rain|drop/i, '雨滴动效'],
+    [/star|twinkle|sparkle|glitter/i, '星光闪烁'],
+    [/particle|firefly|dust|bubble/i, '粒子漂浮'],
+    [/aurora|nebula|cloud|mist|fog/i, '氛围流光'],
+    [/gradient|rainbow|hue|chroma|spectrum/i, '渐变流色'],
+    [/shimmer|shine|sheen|glint|sweep/i, '扫光特效'],
+    [/glow|neon|aura|halo|light/i, '发光/光晕'],
+    [/breath|pulse|beat|heart|throb/i, '呼吸脉动'],
+    [/float|hover|levitate|drift|bob/i, '悬浮漂动'],
+    [/sway|wave|swing|pendulum|ripple/i, '摇曳波纹'],
+    [/spin|rotate|turn|orbit|revolve/i, '旋转动效'],
+    [/bounce|jump|hop/i, '弹跳动效'],
+    [/shake|wiggle|vibrate|jitter/i, '抖动动效'],
+    [/fade|blink|flash|flicker/i, '闪烁/渐隐'],
+    [/marquee|scroll|slide|move|pan|flow/i, '滚动/流动'],
+    [/typing|caret|cursor/i, '光标闪烁'],
+    [/border|frame|edge/i, '边框动效'],
+];
 
-    // 1. 暂停所有运行中的无限循环 CSS/Web 动画
-    try {
-        if (typeof document.getAnimations === 'function') {
-            const allAnims = document.getAnimations();
-            for (let i = 0; i < allAnims.length; i++) {
-                const a = allAnims[i];
-                if (a.playState !== 'running') continue;
-                const timing = a.effect?.getComputedTiming?.();
-                if (timing && timing.iterations === Infinity) {
-                    a.pause();
-                    pausedCss++;
-                }
+const EL_ROLE_HINTS = [
+    [/avatar|portrait/i, '头像'],
+    [/title|heading|header|caption|name_text/i, '标题/名字'],
+    [/badge|tag|pill|chip/i, '标签'],
+    [/btn|button/i, '按钮'],
+    [/icon|fa-|emoji/i, '图标'],
+    [/border|frame|ring/i, '边框'],
+    [/progress|bar|meter/i, '进度条'],
+    [/bg|background|backdrop|wallpaper/i, '背景'],
+    [/card|panel|box|status/i, '卡片/状态栏'],
+];
+
+function classifyAnimRegion(el, hostIframe = null) {
+    if (hostIframe) {
+        if (hostIframe.closest?.('#chat .mes_text')) return '正文框架';
+        return '脚本框架';
+    }
+    if (!el || typeof el.closest !== 'function') return '全局界面';
+    if (el.closest('#chat .mes_text')) return '正文状态栏';
+    if (el.closest('#chat .mes')) return '楼层装饰';
+    if (el.closest('#left-nav-panel, #right-nav-panel')) return '侧边面板';
+    if (el.closest('#top-bar, #top-settings-holder')) return '顶栏/抽屉';
+    if (el.closest('#bg1, #bg_custom')) return '背景层';
+    if (el.closest('#sheld, #form_sheld')) return '聊天主框';
+    if (el.closest('#movingDivs')) return '悬浮窗口';
+    return '界面/脚本浮层';
+}
+
+function detectElementRole(el, anim = null) {
+    if (!el) return '';
+    const tag = el.tagName || '';
+    const sig = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+    let role = '';
+    if (el.closest?.('.mesAvatarWrapper, .avatar')) {
+        role = '头像';
+    } else if (/^H[1-6]$/.test(tag) || el.closest?.('.name_text')) {
+        role = '标题/名字';
+    } else if (tag === 'BUTTON' || tag === 'A') {
+        role = '按钮';
+    } else if (tag === 'IMG') {
+        role = '图片';
+    } else if (tag === 'SVG') {
+        role = '矢量图标';
+    } else {
+        for (let i = 0; i < EL_ROLE_HINTS.length; i++) {
+            if (EL_ROLE_HINTS[i][0].test(sig)) {
+                role = EL_ROLE_HINTS[i][1];
+                break;
             }
         }
-    } catch (_) {}
+    }
+    const pseudo = anim?.effect?.pseudoElement;
+    if (pseudo === '::before' || pseudo === '::after') {
+        return role ? `${role}装饰层` : '装饰光效层';
+    }
+    return role;
+}
 
-    // 2. 暂停所有含 SMIL 动效的 <svg> 矢量动画
+function extractReadableHint(el) {
+    if (!el) return '';
     try {
-        const svgs = document.querySelectorAll('svg');
-        for (let i = 0; i < svgs.length; i++) {
-            const svg = svgs[i];
-            if (!hasSvgSmilAnimation(svg)) continue;
-            manuallyPausedSvgs.add(svg);
-            if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
-            svg.pauseAnimations();
-            pausedSvg++;
+        const rawText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (rawText && rawText.length <= 20) return `"${rawText}"`;
+        if (rawText && rawText.length > 20) return `"${rawText.slice(0, 14)}…"`;
+    } catch (_) {}
+    const attrLabel = el.getAttribute?.('aria-label') || el.getAttribute?.('title') || el.getAttribute?.('alt');
+    if (attrLabel && attrLabel.trim()) {
+        return `"${attrLabel.trim().slice(0, 16)}"`;
+    }
+    if (el.id) return `#${el.id.slice(0, 24)}`;
+    if (typeof el.className === 'string' && el.className.trim()) {
+        const cls = el.className.trim().split(/\s+/).filter((c) => !c.startsWith('st-mpb-')).slice(0, 2).join('.');
+        if (cls) return `.${cls.slice(0, 26)}`;
+    }
+    return el.tagName ? el.tagName.toLowerCase() : '元素';
+}
+
+function getCssAnimRawName(anim) {
+    if (typeof anim.animationName === 'string' && anim.animationName) {
+        return anim.animationName;
+    }
+    if (typeof anim.id === 'string' && anim.id) {
+        return anim.id;
+    }
+    try {
+        const kfs = anim.effect?.getKeyframes?.();
+        if (Array.isArray(kfs) && kfs.length > 0) {
+            const props = Object.keys(kfs[0]).filter((k) => k !== 'offset' && k !== 'computedOffset' && k !== 'easing' && k !== 'composite');
+            if (props.length > 0) return `JS:${props.slice(0, 2).join('+')}`;
         }
     } catch (_) {}
+    return '';
+}
 
-    // 3. 清除已记录的屏外自动暂停映射，防止滚回屏幕时把用户手动暂停的无限动画重新恢复
-    document.querySelectorAll('#chat .mes').forEach((mes) => {
-        offscreenPausedAnims.delete(mes);
-        offscreenPausedSvgs.delete(mes);
-    });
+function buildFriendlyAnimName(rawName, el, anim) {
+    const sig = `${rawName} ${el?.id || ''} ${typeof el?.className === 'string' ? el.className : ''}`;
+    let effectZh = '';
+    for (let i = 0; i < ANIM_NAME_HINTS.length; i++) {
+        if (ANIM_NAME_HINTS[i][0].test(sig)) {
+            effectZh = ANIM_NAME_HINTS[i][1];
+            break;
+        }
+    }
+    const role = detectElementRole(el, anim);
+    if (role && effectZh) return `${role} · ${effectZh}`;
+    if (effectZh) return effectZh;
+    if (role && rawName) return `${role}动效 (${rawName})`;
+    if (role) return `${role}动效`;
+    return rawName || '动态效果';
+}
+
+function collectAccessibleDocuments() {
+    const docs = [{ doc: document, hostIframe: null }];
+    const iframes = document.querySelectorAll('iframe:not(.st-mpb-iframe-collapsed)');
+    for (let i = 0; i < iframes.length; i++) {
+        const iframe = iframes[i];
+        if (isInsideSelfPanel(iframe)) continue;
+        try {
+            const idoc = iframe.contentDocument;
+            if (idoc && idoc.documentElement) {
+                docs.push({ doc: idoc, hostIframe: iframe });
+            }
+        } catch (_) {}
+    }
+    return docs;
+}
+
+function isDecorativeOverlayCanvas(cv) {
+    if (!cv || !cv.isConnected || isInsideSelfPanel(cv)) return false;
+    // 排除 Live2D / VRM / 立绘等角色模型画布，绝不误伤
+    if (cv.closest?.('[id*="live2d" i], [class*="live2d" i], [id*="vrm" i], [class*="vrm" i], #expression-holder, #visual-novel-wrapper')) {
+        return false;
+    }
+    if (manuallyPausedCanvases.has(cv)) return true;
+    try {
+        const cs = getComputedStyle(cv);
+        if (cs.display === 'none') return false;
+        const rect = cv.getBoundingClientRect();
+        if (rect.width < 24 || rect.height < 24) return false;
+        const isOverlay = (cs.position === 'fixed' || cs.position === 'absolute')
+            && (cs.pointerEvents === 'none' || rect.width >= window.innerWidth * 0.5 || rect.height >= window.innerHeight * 0.4);
+        const inEffectContainer = Boolean(
+            cv.closest?.('[id*="snow" i], [class*="snow" i], [id*="particle" i], [class*="particle" i], [id*="effect" i], [class*="effect" i], [id*="petal" i], [class*="petal" i], [id*="sakura" i], [class*="sakura" i], [id*="rain" i], [class*="rain" i], [id*="star" i], [class*="star" i], #bg1, #bg_custom')
+        );
+        return isOverlay || inEffectContainer;
+    } catch (_) {
+        return false;
+    }
+}
+
+function scanAnimationGroups() {
+    pruneDetachedManualAnims();
+    const groupsMap = new Map();
+    const docs = collectAccessibleDocuments();
+
+    const addToGroup = (key, meta, payload) => {
+        let g = groupsMap.get(key);
+        if (!g) {
+            g = {
+                key,
+                kind: meta.kind,
+                region: meta.region,
+                name: meta.name,
+                rawName: meta.rawName || '',
+                hints: [],
+                items: [],
+                elements: [],
+                hostIframe: meta.hostIframe || null,
+                pausedCount: 0,
+                runningCount: 0,
+            };
+            groupsMap.set(key, g);
+        }
+        g.items.push(payload.item);
+        if (payload.el && g.elements.length < 12) g.elements.push(payload.el);
+        if (meta.hint && g.hints.length < 2 && !g.hints.includes(meta.hint)) {
+            g.hints.push(meta.hint);
+        }
+        if (payload.isManualPaused) g.pausedCount++;
+        else g.runningCount++;
+    };
+
+    // 1. 扫描 CSS / Web 无限循环动画（含主页面、酒馆助手脚本注入、同源 iframe）
+    for (const { doc, hostIframe } of docs) {
+        try {
+            if (typeof doc.getAnimations !== 'function') continue;
+            const anims = doc.getAnimations();
+            for (let i = 0; i < anims.length; i++) {
+                const a = anims[i];
+                const isManual = manuallyPausedAnims.has(a);
+                if (!isManual && a.playState !== 'running') continue;
+
+                const timing = a.effect?.getComputedTiming?.();
+                if (!isManual && (!timing || timing.iterations !== Infinity)) continue;
+
+                const el = getAnimTargetElement(a);
+                if (!el || !el.isConnected || isInsideSelfPanel(el)) continue;
+
+                const region = classifyAnimRegion(el, hostIframe);
+                const rawName = getCssAnimRawName(a);
+                const displayName = buildFriendlyAnimName(rawName, el, a);
+                const hint = extractReadableHint(el);
+                // 若元素自身带明确短文案（如动态装饰标题），按文案细分，避免与同区其他同类动效混在一起
+                const textDistinguish = hint.startsWith('"') ? `|txt:${hint}` : '';
+                const key = `css|${region}|${rawName || displayName}${textDistinguish}`;
+
+                addToGroup(key, { kind: 'css', region, name: displayName, rawName, hint, hostIframe }, {
+                    item: a,
+                    el,
+                    isManualPaused: isManual,
+                });
+            }
+        } catch (_) {}
+
+        // 2. 扫描含 SMIL 动效的 <svg>
+        try {
+            const svgs = doc.querySelectorAll('svg');
+            for (let i = 0; i < svgs.length; i++) {
+                const svg = svgs[i];
+                if (!svg.isConnected || isInsideSelfPanel(svg)) continue;
+                const isManual = manuallyPausedSvgs.has(svg);
+                if (!isManual && !hasSvgSmilAnimation(svg)) continue;
+                const isPausedNow = typeof svg.animationsPaused === 'function' && svg.animationsPaused();
+                if (!isManual && isPausedNow) continue;
+
+                const region = classifyAnimRegion(svg, hostIframe);
+                const hint = extractReadableHint(svg.parentElement || svg);
+                const key = `svg|${region}|${hint}`;
+                addToGroup(key, { kind: 'svg', region, name: 'SVG 矢量动效', rawName: 'SVG', hint, hostIframe }, {
+                    item: svg,
+                    el: svg,
+                    isManualPaused: isManual,
+                });
+            }
+        } catch (_) {}
+
+        // 3. 扫描脚本装饰画布 <canvas>（如落雪/星光/花瓣粒子等）
+        try {
+            const canvases = doc.querySelectorAll('canvas');
+            for (let i = 0; i < canvases.length; i++) {
+                const cv = canvases[i];
+                if (!isDecorativeOverlayCanvas(cv)) continue;
+                const isManual = manuallyPausedCanvases.has(cv);
+                const region = hostIframe ? '脚本框架画布' : '脚本/背景画布';
+                const hint = extractReadableHint(cv);
+                const displayName = buildFriendlyAnimName('canvas', cv, null);
+                const label = displayName === 'canvas' ? '装饰画布 (如落雪/粒子)' : `装饰画布 · ${displayName}`;
+                const key = `canvas|${region}|${hint}|${i}`;
+                addToGroup(key, { kind: 'canvas', region, name: label, rawName: 'canvas', hint, hostIframe }, {
+                    item: cv,
+                    el: cv,
+                    isManualPaused: isManual,
+                });
+            }
+        } catch (_) {}
+    }
+
+    const list = Array.from(groupsMap.values());
+    // 仅在扫描时排一次序；之后点击单个开关原地更新，绝不重排也不回顶
+    list.sort((a, b) => (b.pausedCount - a.pausedCount) || (b.items.length - a.items.length));
+    lastScannedAnimGroups = list;
+    return list;
+}
+
+function recountGroupState(group) {
+    if (!group) return;
+    let paused = 0;
+    let running = 0;
+    if (group.kind === 'css') {
+        for (const a of group.items) {
+            if (manuallyPausedAnims.has(a)) paused++;
+            else running++;
+        }
+    } else if (group.kind === 'svg') {
+        for (const svg of group.items) {
+            if (manuallyPausedSvgs.has(svg)) paused++;
+            else running++;
+        }
+    } else if (group.kind === 'canvas') {
+        for (const cv of group.items) {
+            if (manuallyPausedCanvases.has(cv)) paused++;
+            else running++;
+        }
+    }
+    group.pausedCount = paused;
+    group.runningCount = running;
+}
+
+function setAnimGroupPaused(group, shouldPause) {
+    if (!group) return 0;
+    let changed = 0;
+
+    if (group.kind === 'css') {
+        for (const a of group.items) {
+            if (shouldPause) {
+                const el = getAnimTargetElement(a);
+                const mes = el?.closest?.('#chat .mes');
+                const offSet = mes ? offscreenPausedAnims.get(mes) : null;
+                if (offSet) offSet.delete(a);
+                try {
+                    if (a.playState === 'running') {
+                        a.pause();
+                        changed++;
+                    }
+                    manuallyPausedAnims.add(a);
+                } catch (_) {}
+            } else {
+                manuallyPausedAnims.delete(a);
+                if (releaseSingleManualAnim(a)) changed++;
+            }
+        }
+    } else if (group.kind === 'svg') {
+        for (const svg of group.items) {
+            if (shouldPause) {
+                const mes = svg.closest?.('#chat .mes');
+                const offSet = mes ? offscreenPausedSvgs.get(mes) : null;
+                if (offSet) offSet.delete(svg);
+                try {
+                    if (!(typeof svg.animationsPaused === 'function' && svg.animationsPaused())) {
+                        svg.pauseAnimations();
+                        changed++;
+                    }
+                    manuallyPausedSvgs.add(svg);
+                } catch (_) {}
+            } else {
+                manuallyPausedSvgs.delete(svg);
+                if (releaseSingleManualSvg(svg)) changed++;
+            }
+        }
+    } else if (group.kind === 'canvas') {
+        for (const cv of group.items) {
+            if (!cv || !cv.isConnected) continue;
+            if (shouldPause) {
+                cv.classList.add(CANVAS_PAUSED_CLASS);
+                manuallyPausedCanvases.add(cv);
+                changed++;
+            } else {
+                cv.classList.remove(CANVAS_PAUSED_CLASS);
+                manuallyPausedCanvases.delete(cv);
+                changed++;
+            }
+        }
+    }
+
+    recountGroupState(group);
+    updateAnimButtonBadge();
+    return changed;
+}
+
+function syncAnimRowUI(box, idx) {
+    if (!box) return;
+    const group = lastScannedAnimGroups[idx];
+    if (!group) return;
+    recountGroupState(group);
+
+    const isPaused = group.pausedCount > 0 && group.runningCount === 0;
+    const row = box.querySelector(`.st-mpb-anim-item[data-idx="${idx}"]`);
+    if (row) {
+        row.classList.toggle('is-paused', isPaused);
+        const dot = row.querySelector('.st-mpb-anim-dot');
+        if (dot) dot.textContent = isPaused ? '⏸️' : '▶️';
+        const btn = row.querySelector('.st-mpb-anim-toggle');
+        if (btn) {
+            btn.textContent = isPaused ? '恢复' : '暂停';
+            btn.classList.toggle('paused', isPaused);
+        }
+    }
+
+    const totalPaused = lastScannedAnimGroups.reduce((acc, g) => acc + g.pausedCount, 0);
+    const numEl = document.getElementById('st_mpb_anim_paused_num');
+    if (numEl) numEl.textContent = String(totalPaused);
+}
+
+function flashLocateGroup(group) {
+    if (!group) return;
+    const targets = group.hostIframe ? [group.hostIframe] : group.elements;
+    const valid = targets.filter((el) => el && el.isConnected);
+    if (valid.length === 0) {
+        if (window.toastr) window.toastr.info('该元素当前不在页面中。');
+        return;
+    }
+
+    try {
+        valid[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (_) {}
+
+    for (const el of valid) {
+        el.classList.add(LOCATE_FLASH_CLASS);
+    }
+    setTimeout(() => {
+        for (const el of valid) {
+            el.classList.remove(LOCATE_FLASH_CLASS);
+        }
+    }, 1600);
 
     if (window.toastr) {
-        if (pausedCss > 0 && pausedSvg > 0) {
-            window.toastr.success(`已暂停 ${pausedCss} 个无限循环动画与 ${pausedSvg} 个 SVG 矢量动画。`);
-        } else if (pausedCss > 0) {
-            window.toastr.success(`已暂停当前 ${pausedCss} 个无限循环动画。`);
-        } else if (pausedSvg > 0) {
-            window.toastr.success(`已暂停当前 ${pausedSvg} 个 SVG 矢量动画。`);
-        } else {
-            window.toastr.info('当前没有正在运行的无限循环或 SVG 动画。');
+        window.toastr.info(`已在屏幕上用蓝色虚线框标出 [${group.region}] ${group.name}（1.6秒）。`);
+    }
+}
+
+function resumeAllManualAnimations(silent = false) {
+    let resumed = 0;
+    for (const a of Array.from(manuallyPausedAnims)) {
+        manuallyPausedAnims.delete(a);
+        if (releaseSingleManualAnim(a)) resumed++;
+    }
+    for (const svg of Array.from(manuallyPausedSvgs)) {
+        manuallyPausedSvgs.delete(svg);
+        if (releaseSingleManualSvg(svg)) resumed++;
+    }
+    for (const cv of Array.from(manuallyPausedCanvases)) {
+        manuallyPausedCanvases.delete(cv);
+        if (cv && cv.isConnected) {
+            cv.classList.remove(CANVAS_PAUSED_CLASS);
+            resumed++;
         }
+    }
+    for (let i = 0; i < lastScannedAnimGroups.length; i++) {
+        recountGroupState(lastScannedAnimGroups[i]);
+    }
+    updateAnimButtonBadge();
+    if (!silent && window.toastr) {
+        window.toastr.success(resumed > 0 ? `已恢复 ${resumed} 处手动暂停的动效。` : '当前没有被手动暂停的动效。');
+    }
+}
+
+function renderAnimManagerBox(forceOpen = true, preserveScroll = false) {
+    const box = document.getElementById('st_mpb_anim_box');
+    if (!box) return;
+    const prevScrollTop = preserveScroll ? (box.querySelector('.st-mpb-anim-list')?.scrollTop || 0) : 0;
+    if (forceOpen) box.classList.add('open');
+
+    const groups = scanAnimationGroups();
+    if (groups.length === 0) {
+        box.innerHTML = [
+            '<div>✅ 当前页面（含脚本与同源框架）没有检测到正在运行的无限循环动效或装饰画布。</div>',
+            '<div class="st-mpb-btn-grid"><button id="st_mpb_anim_rescan" type="button" class="st-mpb-action-btn">重新扫描</button><button id="st_mpb_anim_close" type="button" class="st-mpb-action-btn">收起</button></div>',
+        ].join('');
+        document.getElementById('st_mpb_anim_rescan')?.addEventListener('click', () => renderAnimManagerBox(true, false));
+        document.getElementById('st_mpb_anim_close')?.addEventListener('click', () => box.classList.remove('open'));
+        return;
+    }
+
+    const totalInstances = groups.reduce((acc, g) => acc + g.items.length, 0);
+    const totalPaused = groups.reduce((acc, g) => acc + g.pausedCount, 0);
+
+    const rowsHtml = groups.map((g, idx) => {
+        const isPaused = g.pausedCount > 0 && g.runningCount === 0;
+        const countBadge = g.items.length > 1 ? ` ×${g.items.length}` : '';
+        const subParts = [];
+        if (g.hints.length > 0) subParts.push(g.hints.join(' / '));
+        if (g.rawName && !g.name.includes(g.rawName) && g.rawName !== 'SVG' && g.rawName !== 'canvas') {
+            subParts.push(g.rawName);
+        }
+        const subText = subParts.join(' · ');
+        const statusDot = isPaused ? '⏸️' : '▶️';
+        return `
+            <div class="st-mpb-anim-item${isPaused ? ' is-paused' : ''}" data-idx="${idx}">
+                <div class="st-mpb-anim-meta">
+                    <div class="st-mpb-anim-title"><span class="st-mpb-anim-dot">${statusDot}</span> <b>[${escapeHtml(g.region)}]</b> ${escapeHtml(g.name)}${countBadge}</div>
+                    ${subText ? `<div class="st-mpb-anim-sub">${escapeHtml(subText)}</div>` : ''}
+                </div>
+                <div class="st-mpb-anim-ops">
+                    <button type="button" class="st-mpb-mini-btn st-mpb-anim-locate" data-idx="${idx}" title="在屏幕上闪框定位">定位</button>
+                    <button type="button" class="st-mpb-mini-btn st-mpb-anim-toggle ${isPaused ? 'paused' : ''}" data-idx="${idx}">${isPaused ? '恢复' : '暂停'}</button>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    box.innerHTML = [
+        `<div>🎞️ 检测到 <b>${groups.length}</b> 组动效（共 ${totalInstances} 处 ｜ 已手动暂停 <b id="st_mpb_anim_paused_num">${totalPaused}</b> 处）</div>`,
+        `<div class="st-mpb-hint">点击单条「暂停/恢复」会原地切换不回顶，方便逐条试效果；点「定位」可在界面上闪框确认位置。</div>`,
+        `<div class="st-mpb-anim-list">${rowsHtml}</div>`,
+        `<div class="st-mpb-btn-grid">
+            <button id="st_mpb_anim_pause_all" type="button" class="st-mpb-action-btn">全部暂停</button>
+            <button id="st_mpb_anim_resume_all" type="button" class="st-mpb-action-btn">全部恢复</button>
+            <button id="st_mpb_anim_rescan" type="button" class="st-mpb-action-btn">重新扫描</button>
+            <button id="st_mpb_anim_close" type="button" class="st-mpb-action-btn">收起</button>
+        </div>`,
+    ].join('');
+
+    if (preserveScroll && prevScrollTop > 0) {
+        const listEl = box.querySelector('.st-mpb-anim-list');
+        if (listEl) listEl.scrollTop = prevScrollTop;
+    }
+
+    box.querySelectorAll('.st-mpb-anim-locate').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.idx, 10);
+            flashLocateGroup(lastScannedAnimGroups[idx]);
+        });
+    });
+
+    // 原地更新状态：不重绘整个列表、不重新排序、绝不回顶
+    box.querySelectorAll('.st-mpb-anim-toggle').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.idx, 10);
+            const group = lastScannedAnimGroups[idx];
+            if (!group) return;
+            const currentlyPaused = group.pausedCount > 0 && group.runningCount === 0;
+            setAnimGroupPaused(group, !currentlyPaused);
+            syncAnimRowUI(box, idx);
+        });
+    });
+
+    document.getElementById('st_mpb_anim_pause_all')?.addEventListener('click', () => {
+        let count = 0;
+        for (let i = 0; i < lastScannedAnimGroups.length; i++) {
+            count += setAnimGroupPaused(lastScannedAnimGroups[i], true);
+            syncAnimRowUI(box, i);
+        }
+        if (window.toastr) {
+            window.toastr.success(count > 0 ? `已暂停当前 ${count} 处动效（随时可单条或全部恢复）。` : '全部动效已处于暂停状态。');
+        }
+    });
+
+    document.getElementById('st_mpb_anim_resume_all')?.addEventListener('click', () => {
+        resumeAllManualAnimations(false);
+        for (let i = 0; i < lastScannedAnimGroups.length; i++) {
+            syncAnimRowUI(box, i);
+        }
+    });
+
+    document.getElementById('st_mpb_anim_rescan')?.addEventListener('click', () => renderAnimManagerBox(true, true));
+    document.getElementById('st_mpb_anim_close')?.addEventListener('click', () => box.classList.remove('open'));
+}
+
+function toggleAnimManagerBox() {
+    const box = document.getElementById('st_mpb_anim_box');
+    if (!box) return;
+    if (box.classList.contains('open')) {
+        box.classList.remove('open');
+    } else {
+        renderAnimManagerBox(true, false);
     }
 }
 
@@ -1730,23 +2323,23 @@ function buildSettingsPanel() {
     const toggleRow = (id, label, checked) => `
         <label class="st-mpb-item">
             <span class="st-mpb-item-label">${label}</span>
-            <span class="st-mpb-switch">
-                <input id="${id}" type="checkbox" ${checked ? 'checked' : ''} />
-                <span class="st-mpb-slider"></span>
-            </span>
+            <input id="${id}" class="st-mpb-checkbox" type="checkbox" ${checked ? 'checked' : ''} />
         </label>`;
+
+    const chipBtn = (id, label, active) => `
+        <button id="${id}" type="button" class="st-mpb-chip${active ? ' active' : ''}" aria-pressed="${active ? 'true' : 'false'}">${active ? '✓ ' : ''}${label}</button>`;
 
     const html = `
 <div id="${PANEL_ID}" class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-        <b>ST 移动性能助手</b>
+        <b>轻舟 · ST 性能助手</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
         <div class="st-mpb-settings-group">
             <div class="st-mpb-env-bar">
                 <span><span class="st-mpb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="st-mpb-env-tag">v2.3.0</span>
+                <span class="st-mpb-env-tag">v2.3.1</span>
             </div>
 
             <div class="st-mpb-card">
@@ -1771,20 +2364,21 @@ function buildSettingsPanel() {
                 <div class="st-mpb-scope-row">
                     <span class="st-mpb-item-label">体检范围</span>
                     <div class="st-mpb-scope-pills">
-                        <label class="st-mpb-pill"><input id="st_mpb_audit_global" type="checkbox" ${cfg.auditGlobalRegex ? 'checked' : ''} /><span>全局</span></label>
-                        <label class="st-mpb-pill"><input id="st_mpb_audit_preset" type="checkbox" ${cfg.auditPresetRegex ? 'checked' : ''} /><span>预设</span></label>
-                        <label class="st-mpb-pill"><input id="st_mpb_audit_scoped" type="checkbox" ${cfg.auditScopedRegex ? 'checked' : ''} /><span>局部</span></label>
+                        ${chipBtn('st_mpb_audit_global', '全局', cfg.auditGlobalRegex)}
+                        ${chipBtn('st_mpb_audit_preset', '预设', cfg.auditPresetRegex)}
+                        ${chipBtn('st_mpb_audit_scoped', '局部', cfg.auditScopedRegex)}
                     </div>
                 </div>
                 ${toggleRow('st_mpb_keep_last_swipe', '清理时保留最新楼分支', cfg.keepLastSwipeOnClean)}
             </div>
 
             <div id="st_mpb_stats_box" class="st-mpb-stats-card">点击「刷新诊断」查看当前 DOM 状态</div>
+            <div id="st_mpb_anim_box" class="st-mpb-anim-box"></div>
             <div id="st_mpb_regex_audit_box" class="st-mpb-regex-audit-box"></div>
 
             <div class="st-mpb-btn-grid">
                 <button id="st_mpb_btn_refresh" type="button" class="st-mpb-action-btn">刷新诊断</button>
-                <button id="st_mpb_btn_pause_anim" type="button" class="st-mpb-action-btn">暂停无限动画</button>
+                <button id="st_mpb_btn_pause_anim" type="button" class="st-mpb-action-btn">动画管理</button>
                 <button id="st_mpb_btn_regex_audit" type="button" class="st-mpb-action-btn">体检正则</button>
                 <button id="st_mpb_btn_regex_bench" type="button" class="st-mpb-action-btn">正则测速</button>
                 <button id="st_mpb_btn_rescan" type="button" class="st-mpb-action-btn">收起旧楼</button>
@@ -1842,16 +2436,30 @@ function buildSettingsPanel() {
     bindCheckbox('st_mpb_collapse_iframes', 'collapseOldIframes', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('st_mpb_collapse_html', 'collapseOldHtml', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('st_mpb_keep_last_swipe', 'keepLastSwipeOnClean');
-    bindCheckbox('st_mpb_audit_global', 'auditGlobalRegex');
-    bindCheckbox('st_mpb_audit_preset', 'auditPresetRegex');
-    bindCheckbox('st_mpb_audit_scoped', 'auditScopedRegex');
+    const bindChip = (id, key, label) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('click', () => {
+            const c = getSettings();
+            const next = !c[key];
+            c[key] = next;
+            el.classList.toggle('active', next);
+            el.setAttribute('aria-pressed', next ? 'true' : 'false');
+            el.textContent = `${next ? '✓ ' : ''}${label}`;
+            saveSettings();
+        });
+    };
+    bindChip('st_mpb_audit_global', 'auditGlobalRegex', '全局');
+    bindChip('st_mpb_audit_preset', 'auditPresetRegex', '预设');
+    bindChip('st_mpb_audit_scoped', 'auditScopedRegex', '局部');
 
     bindNumber('st_mpb_keep_recent_char', 'keepRecentCharCount', 0, 20, () => {
         restoreAllCollapsed();
         scheduleScan(50);
     });
 
-    document.getElementById('st_mpb_btn_pause_anim')?.addEventListener('click', pauseInfiniteAnimationsOnce);
+    document.getElementById('st_mpb_btn_pause_anim')?.addEventListener('click', toggleAnimManagerBox);
+    updateAnimButtonBadge();
     document.getElementById('st_mpb_btn_refresh')?.addEventListener('click', refreshStatsUI);
     document.getElementById('st_mpb_btn_regex_audit')?.addEventListener('click', runRegexAudit);
     document.getElementById('st_mpb_btn_regex_bench')?.addEventListener('click', runRegexBenchmark);
@@ -1870,7 +2478,7 @@ function buildSettingsPanel() {
 }
 
 // ----------------------------------------------------------------------------
-// 初始化入口（适配 SillyDroid / 原版 SillyTavern / 云酒馆）
+// 初始化入口（适配 SillyDroid / 原版 SillyTavern / 网页云酒馆）
 // ----------------------------------------------------------------------------
 async function init() {
     if (isInitialized) return;
@@ -1902,6 +2510,14 @@ async function init() {
             });
         }
 
+        // 标准 ST / SD 场景下用户消息渲染或楼层编辑后，补挂屏外减负观察（零轮询）
+        if (event_types.USER_MESSAGE_RENDERED) {
+            eventSource.on(event_types.USER_MESSAGE_RENDERED, () => setTimeout(syncOffscreenFloorCool, 120));
+        }
+        if (event_types.MESSAGE_EDITED) {
+            eventSource.on(event_types.MESSAGE_EDITED, () => scheduleScan(250));
+        }
+
         if (event_types.GENERATION_STARTED) {
             eventSource.on(event_types.GENERATION_STARTED, onGenerationStart);
         }
@@ -1924,10 +2540,16 @@ async function init() {
             eventSource.on(ev, markChatDirty);
         }
         if (event_types.CHAT_CHANGED) {
-            eventSource.on(event_types.CHAT_CHANGED, clearChatDirty);
+            eventSource.on(event_types.CHAT_CHANGED, () => {
+                clearChatDirty();
+                pruneDetachedManualAnims();
+            });
         }
         if (event_types.CHAT_LOADED) {
-            eventSource.on(event_types.CHAT_LOADED, clearChatDirty);
+            eventSource.on(event_types.CHAT_LOADED, () => {
+                clearChatDirty();
+                pruneDetachedManualAnims();
+            });
         }
     }
 
@@ -1935,7 +2557,7 @@ async function init() {
     window.addEventListener('pagehide', onPageHideOrBackground);
 
     scheduleScan(700);
-    console.log(`[ST-Mobile-Perf-Booster] v2.3.0 已加载 (SD=${env.isSD}, Android=${env.isAndroid}, iOS=${env.isIOS})`);
+    console.log(`[轻舟-ST] v2.3.1 已加载 (SD=${env.isSD}, Android=${env.isAndroid}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
